@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 
 import numpy as np
 
+from core.model_registry import ExecutionTier, ModelRegistry
 from core.schema_inference import (
     ExecutionStatus,
     ModuleResult,
@@ -20,6 +21,7 @@ from modules.video.color_engine_video import (
     apply_temporal_color_balance,
 )
 from modules.video.keyframe_extractor import (
+    ExtractedKeyframe,
     MAX_MEMORY_BUDGET_BYTES,
     extract_keyframes,
 )
@@ -58,6 +60,8 @@ def process_video_pipeline(
     gain: ColorTriplet = 1.0,
     saturation: float = 1.0,
     preset: str = "Custom",
+    processing_tier: str = "tier1",
+    neural_model: str = "Real-ESRGAN (4x Super-Res)",
     dataset_version: str = "video_upload",
 ) -> VideoTransformResult:
     """Run streamed extraction, scene cuts, blur triage, and EMA color grading."""
@@ -91,7 +95,7 @@ def process_video_pipeline(
                 "decode_error": "the decoder could not retrieve the next sample",
             }[reason]
             issues.append(
-                f"Partial sampling: {why}. Metrics and exports cover only the "
+                f"Partial sampling: {why}. Diagnostics and the frame archive cover only the "
                 f"{len(keyframes)} sampled frames through source frame {keyframes[-1].frame_index}."
             )
             audit_log.extend(issues)
@@ -160,8 +164,71 @@ def process_video_pipeline(
             )
         )
 
+        requested_tier = str(processing_tier or "tier1").lower()
+        video_tier = ModelRegistry.resolve_tier("real-esrgan")
+        neural_applied = False
+        neural_runtime = "none"
+        neural_fallback_reason = None
+        neural_frames_enhanced = 0
+        color_input_keyframes = keyframes
+        next_step_id = 4
+
+        if requested_tier == "tier2":
+            from modules.image.neural_restoration import run_neural_restoration
+
+            restored_frames: List[ExtractedKeyframe] = []
+            for kf in keyframes:
+                res = run_neural_restoration(
+                    kf.image_bgr,
+                    model_name=neural_model,
+                    scale_factor=1,
+                )
+                if res.get("neural_applied"):
+                    neural_applied = True
+                    neural_runtime = str(res.get("runtime", "onnxruntime"))
+                    neural_frames_enhanced += 1
+                    restored_frames.append(
+                        ExtractedKeyframe(
+                            frame_index=kf.frame_index,
+                            timestamp_sec=kf.timestamp_sec,
+                            image_bgr=res["image_bgr"],
+                        )
+                    )
+                else:
+                    neural_fallback_reason = str(
+                        res.get("fallback_reason", "neural_unavailable")
+                    )
+                    restored_frames.append(kf)
+
+            if neural_applied:
+                color_input_keyframes = restored_frames
+                audit_log.append(
+                    f"[VIDEO] Tier-2 Neural enhancement ({neural_model}, runtime={neural_runtime}) "
+                    f"restored {neural_frames_enhanced}/{len(keyframes)} keyframes."
+                )
+                actions.append(
+                    TransformationAction(
+                        step_id=next_step_id,
+                        module="video",
+                        action_type="neural_keyframe_restoration",
+                        target_columns=[],
+                        parameters={
+                            "model_name": str(neural_model),
+                            "runtime": neural_runtime,
+                            "frames_enhanced": int(neural_frames_enhanced),
+                        },
+                    )
+                )
+                next_step_id += 1
+            else:
+                audit_log.append(
+                    f"[VIDEO] Tier-2 Neural skipped ({neural_fallback_reason}); "
+                    "continued with Tier-1 classical video pipeline."
+                )
+        neural_at = time.perf_counter()
+
         color_info = apply_temporal_color_balance(
-            keyframes,
+            color_input_keyframes,
             alpha=ema_alpha,
             method=white_balance_method,
             scene_cut_indices=scene_info["scene_cut_indices"],
@@ -178,7 +245,7 @@ def process_video_pipeline(
         )
         actions.append(
             TransformationAction(
-                step_id=4,
+                step_id=next_step_id,
                 module="video",
                 action_type="ema_temporal_color_balance",
                 target_columns=[],
@@ -190,9 +257,27 @@ def process_video_pipeline(
             )
         )
 
+        engine_used = (
+            "SOTA_Neural_Video"
+            if neural_applied
+            else "Tier1_Video_Classical"
+        )
         finished = time.perf_counter()
         elapsed_ms = (finished - started) * 1000.0
         metrics: Dict[str, Any] = {
+            "engine_used": engine_used,
+            "execution_tier": (
+                ExecutionTier.SOTA_NEURAL.value
+                if neural_applied
+                else ExecutionTier.CLASSICAL_FALLBACK.value
+            ),
+            "registry_tier": video_tier.value,
+            "processing_tier": requested_tier,
+            "neural_applied": bool(neural_applied),
+            "neural_model": str(neural_model) if requested_tier == "tier2" else None,
+            "neural_runtime": neural_runtime,
+            "neural_frames_enhanced": int(neural_frames_enhanced),
+            "neural_fallback_reason": neural_fallback_reason,
             "source_name": extracted["source_name"],
             "fps": fps,
             "width": extracted["width"],
@@ -215,6 +300,7 @@ def process_video_pipeline(
             "within_memory_budget": extracted["within_memory_budget"],
             "scene_cut_count": len(scene_info["scene_cuts"]),
             "scene_count": scene_info["scene_count"],
+            "scene_cut_threshold": scene_info["threshold"],
             "scene_cut_indices": scene_info["scene_cut_indices"],
             "min_scene_correlation": scene_info["min_correlation"],
             "sharp_frames": blur_info["sharp_frames"],
@@ -223,14 +309,20 @@ def process_video_pipeline(
             "mean_laplacian_variance": blur_info["mean_laplacian_variance"],
             "mean_flow_magnitude": blur_info["mean_flow_magnitude"],
             "ema_alpha": float(ema_alpha),
-            "white_balance_method": str(white_balance_method),
+            "white_balance_method": color_info["method"],
             "color_preset": str(preset),
+            "apply_grading": bool(apply_grading),
+            "lift": np.asarray(lift).tolist(),
+            "gamma": np.asarray(gamma).tolist(),
+            "gain": np.asarray(gain).tolist(),
+            "saturation": float(saturation),
             "execution_time_ms": elapsed_ms,
             "stage_times_ms": {
                 "stage_and_decode": (decoded_at - started) * 1000,
                 "scene_detection": (scenes_at - decoded_at) * 1000,
                 "blur_analysis": (blur_at - scenes_at) * 1000,
-                "color_balance": (finished - blur_at) * 1000,
+                "neural_restoration": (neural_at - blur_at) * 1000,
+                "color_balance": (finished - neural_at) * 1000,
             },
         }
         artifacts: Dict[str, Any] = {

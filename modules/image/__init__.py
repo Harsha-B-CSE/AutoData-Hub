@@ -40,6 +40,11 @@ from .neural_restoration import (
     prepare_pytorch_vision_tensor,
     run_neural_restoration,
 )
+from .pipeline_image import (
+    GradeSettings,
+    ImagePipelineBuffer,
+    bind_image_buffer,
+)
 
 __all__ = [
     "ImageProfiler",
@@ -82,4 +87,7 @@ __all__ = [
     "get_neural_model_status",
     "prepare_pytorch_vision_tensor",
     "run_neural_restoration",
+    "GradeSettings",
+    "ImagePipelineBuffer",
+    "bind_image_buffer",
 ]

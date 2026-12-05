@@ -59,6 +59,11 @@ def render_tab_custom_tuner(
         "Studio Mastering Preset",
         options=list(STUDIO_PRESETS),
         key="voice_studio_preset",
+        help=(
+            "**What it does:** Applies a complete studio EQ + de-esser + compression + true-peak chain, or unlocks manual custom controls (`Custom`).\n\n"
+            "**When to use Presets:** Instant podcast/broadcast/clarity polish.\n\n"
+            "**When to use `Custom`:** Fixing specific room boom, harsh `S` sibilance, or dynamic volume swings."
+        ),
     )
     st.markdown("#### Interactive 3-Band EQ")
     low_column, mid_column, high_column = st.columns(3)
@@ -70,6 +75,11 @@ def render_tab_custom_tuner(
             value=0.0,
             step=0.5,
             key="voice_tuner_low_db",
+            help=(
+                "**What it does:** Adjusts vocal warmth/weight (`20–250 Hz`).\n\n"
+                "**When to raise (+1 to +4 dB):** Thin/tinny laptop mics.\n\n"
+                "**When to lower (-2 to -6 dB):** Boomy/muddy chest resonance or close-mic proximity effect."
+            ),
         )
     with mid_column:
         mid_gain = st.slider(
@@ -79,6 +89,11 @@ def render_tab_custom_tuner(
             value=0.0,
             step=0.5,
             key="voice_tuner_mid_db",
+            help=(
+                "**What it does:** Controls speech body and articulation (`250 Hz–2.5 kHz`).\n\n"
+                "**When to raise (+1 to +3 dB):** Muffled voice behind a mask or distant room.\n\n"
+                "**When to lower (-1 to -4 dB):** Boxy/nasal telephone-like midrange."
+            ),
         )
     with high_column:
         high_gain = st.slider(
@@ -88,6 +103,11 @@ def render_tab_custom_tuner(
             value=0.0,
             step=0.5,
             key="voice_tuner_high_db",
+            help=(
+                "**What it does:** Controls vocal crispness, breathiness, and air (`2.5–16 kHz`).\n\n"
+                "**When to raise (+1 to +4 dB):** Dull/dark microphones.\n\n"
+                "**When to lower (-1 to -4 dB):** Harsh `S`/`T` sibilance or noisy high-frequency hiss."
+            ),
         )
 
     custom_params = None
@@ -114,6 +134,7 @@ def render_tab_custom_tuner(
                     "Enable Low-Cut Filter",
                     value=True,
                     key="voice_studio_highpass_enabled",
+                    help="Removes sub-bass rumble (AC, desk bumps, wind) below the cutoff frequency. Keep ON for speech; turn OFF only for deep bass instruments.",
                 )
                 highpass_cutoff = st.slider(
                     "Low-Cut Frequency (Hz)",
@@ -122,6 +143,7 @@ def render_tab_custom_tuner(
                     value=80.0,
                     step=5.0,
                     key="voice_studio_highpass",
+                    help="Raise (90–120 Hz) for plosives/wind noise; lower (60–80 Hz) for deep male voices.",
                 )
                 low_shelf_frequency = st.slider(
                     "Low-Shelf Frequency (Hz)",
@@ -130,6 +152,7 @@ def render_tab_custom_tuner(
                     value=150.0,
                     step=5.0,
                     key="voice_studio_low_shelf_freq",
+                    help="Corner frequency where the Low Bass shelf applies. Raise (~200 Hz) to warm thin voices; lower (~100 Hz) to tighten sub-bass only.",
                 )
                 low_mid_gain = st.slider(
                     "Low-Mid Bell Gain (dB)",
@@ -138,6 +161,7 @@ def render_tab_custom_tuner(
                     value=0.0,
                     step=0.5,
                     key="voice_studio_low_mid_gain",
+                    help="Cut (-2 to -5 dB) around 250–500 Hz to remove mud/boominess; avoid boosting above +3 dB unless voice lacks fullness.",
                 )
                 low_mid_frequency = st.slider(
                     "Low-Mid Frequency (Hz)",
@@ -146,6 +170,7 @@ def render_tab_custom_tuner(
                     value=400.0,
                     step=25.0,
                     key="voice_studio_low_mid_freq",
+                    help="Center frequency for mud/boxiness control (typically 250–400 Hz for mud, 500–800 Hz for boxy rooms).",
                 )
                 low_mid_q = st.slider(
                     "Low-Mid Bell Q",
@@ -154,6 +179,7 @@ def render_tab_custom_tuner(
                     value=1.0,
                     step=0.1,
                     key="voice_studio_low_mid_q",
+                    help="Filter bandwidth: lower Q (0.5–1.5) shapes broad tone naturally; high Q (4–10) notches specific room resonances.",
                 )
             with eq_b:
                 mid_frequency = st.slider(
@@ -163,6 +189,7 @@ def render_tab_custom_tuner(
                     value=float(min(2_500, sample_rate // 2 - 100)),
                     step=50.0,
                     key="voice_studio_mid_freq",
+                    help="Center frequency for the Mid Range slider (800–1500 Hz targets nasality; 2–3 kHz targets speech intelligibility).",
                 )
                 mid_q = st.slider(
                     "Mid Bell Q",
@@ -171,6 +198,7 @@ def render_tab_custom_tuner(
                     value=1.2,
                     step=0.1,
                     key="voice_studio_mid_q",
+                    help="Mid bell narrowness. Keep 0.8–2.0 for natural tone; raise to target a narrow honky resonance.",
                 )
                 presence_gain = st.slider(
                     "Presence Bell Gain (dB)",
@@ -179,6 +207,7 @@ def render_tab_custom_tuner(
                     value=0.0,
                     step=0.5,
                     key="voice_studio_presence_gain",
+                    help="Boosts (+1 to +3 dB) vocal clarity and consonant bite; cut if voice sounds piercing or fatiguing.",
                 )
                 presence_frequency = st.slider(
                     "Presence Frequency (Hz)",
@@ -187,6 +216,7 @@ def render_tab_custom_tuner(
                     value=float(min(5_000, maximum_frequency)),
                     step=50.0,
                     key="voice_studio_presence_freq",
+                    help="Presence region (3–6 kHz). Lower (~3.5 kHz) for speech cut-through; higher (~5–6 kHz) for crisp sheen.",
                 )
             with eq_c:
                 high_shelf_frequency = st.slider(
@@ -196,6 +226,7 @@ def render_tab_custom_tuner(
                     value=float(min(10_000, maximum_frequency)),
                     step=100.0,
                     key="voice_studio_high_shelf_freq",
+                    help="Corner frequency for the High Air shelf (8–12 kHz adds sparkle without harshness; <5 kHz brightens dull speech).",
                 )
                 presence_q = st.slider(
                     "Presence Bell Q",
@@ -204,6 +235,7 @@ def render_tab_custom_tuner(
                     value=1.0,
                     step=0.1,
                     key="voice_studio_presence_q",
+                    help="Bandwidth of the Presence bell (lower = smooth broad lift; higher = targeted bite/sibilance notch).",
                 )
 
             with dynamics_tab:
@@ -222,6 +254,7 @@ def render_tab_custom_tuner(
                     "Enable Dynamic De-Esser",
                     value=True,
                     key="voice_studio_deess_enabled",
+                    help="Tames harsh 'S/SH/CH' sibilance dynamically above 5 kHz without dulling the rest of the track. Disable only if speech already lacks high end.",
                 )
                 deess_threshold = st.slider(
                     "De-Esser Threshold (dBFS)",
@@ -230,6 +263,7 @@ def render_tab_custom_tuner(
                     value=-20.0,
                     step=1.0,
                     key="voice_studio_deess_threshold",
+                    help="Level where sibilance attenuation engages. Lower (-30 to -22 dBFS) for sharp mics; raise (-15 to -10 dBFS) to catch only extreme peaks.",
                 )
                 deess_amount = st.slider(
                     "De-Esser Amount",
@@ -238,6 +272,7 @@ def render_tab_custom_tuner(
                     value=0.5,
                     step=0.05,
                     key="voice_studio_deess_amount",
+                    help="Reduction depth (0 = off, 1 = maximum). Over 0.75 can cause an artificial 'lisp'; keep 0.3–0.6 for natural results.",
                 )
                 deess_attack = st.slider(
                     "De-Esser Attack (ms)",
@@ -246,6 +281,7 @@ def render_tab_custom_tuner(
                     value=1.0,
                     step=0.1,
                     key="voice_studio_deess_attack",
+                    help="How quickly the de-esser reacts (0.5–2 ms catches fast 'S' transients; slower softens only sustained hiss).",
                 )
                 deess_release = st.slider(
                     "De-Esser Release (ms)",
@@ -254,6 +290,7 @@ def render_tab_custom_tuner(
                     value=65.0,
                     step=5.0,
                     key="voice_studio_deess_release",
+                    help="Recovery time after a sibilant ends (40–80 ms recovers before the next vowel; avoid >150 ms unless speech is slow).",
                 )
                 deess_knee = st.slider(
                     "De-Esser Knee (dB)",
@@ -262,12 +299,14 @@ def render_tab_custom_tuner(
                     value=4.0,
                     step=0.5,
                     key="voice_studio_deess_knee",
+                    help="Transition smoothness around threshold (4–8 dB gives transparent de-essing).",
                 )
             with dynamics_b:
                 compressor_enabled = st.toggle(
                     "Enable VCA Compressor",
                     value=True,
                     key="voice_studio_comp_enabled",
+                    help="Evens out quiet whispers and loud shouts. Disable only if preserving wide natural cinematic dynamics.",
                 )
                 compressor_ratio = st.slider(
                     "Compressor Ratio",
@@ -276,6 +315,7 @@ def render_tab_custom_tuner(
                     value=3.0,
                     step=0.5,
                     key="voice_studio_comp_ratio",
+                    help="Gain reduction slope above threshold. Use 2:1–3.5:1 for natural speech; 4:1–6:1 for dense podcasts; avoid >6:1 unless limiting peaks.",
                 )
                 compressor_threshold = st.slider(
                     "Compressor Threshold (dBFS)",
@@ -284,6 +324,7 @@ def render_tab_custom_tuner(
                     value=-18.0,
                     step=1.0,
                     key="voice_studio_comp_threshold",
+                    help="Level where compression starts. Lower (-24 to -18 dBFS) for steady loudness; raise (-12 to -6 dBFS) to tame loud peaks only.",
                 )
                 compressor_knee = st.slider(
                     "Compressor Knee (dB)",
@@ -292,6 +333,7 @@ def render_tab_custom_tuner(
                     value=6.0,
                     step=0.5,
                     key="voice_studio_comp_knee",
+                    help="Softens onset of compression (4–8 dB is smooth/musical; 0 dB is punchy hard-knee).",
                 )
             with dynamics_c:
                 compressor_attack = st.slider(
@@ -301,6 +343,7 @@ def render_tab_custom_tuner(
                     value=10.0,
                     step=0.5,
                     key="voice_studio_comp_attack",
+                    help="Faster (2–8 ms) catches spikes firmly; slower (15–30 ms) preserves initial consonant punch.",
                 )
                 compressor_release = st.slider(
                     "Compressor Release (ms)",
@@ -309,6 +352,7 @@ def render_tab_custom_tuner(
                     value=120.0,
                     step=5.0,
                     key="voice_studio_comp_release",
+                    help="Recovery speed (80–160 ms keeps speech natural; <50 ms can pump background noise).",
                 )
                 compressor_makeup = st.slider(
                     "Compressor Makeup (dB)",
@@ -317,6 +361,7 @@ def render_tab_custom_tuner(
                     value=0.0,
                     step=0.5,
                     key="voice_studio_comp_makeup",
+                    help="Restores output volume after compression reduces peaks. Avoid raising if loudness/limiter is already near 0 dBFS.",
                 )
 
             with harmonics_tab:
@@ -335,6 +380,7 @@ def render_tab_custom_tuner(
                     "Harmonic Character",
                     options=["tube", "tape"],
                     key="voice_studio_sat_type",
+                    help="**tube:** Warm even-order fullness (great for thin voices). **tape:** Subtle odd-harmonic density and soft transient rounding.",
                 )
                 saturation_drive = st.slider(
                     "Harmonic Drive",
@@ -343,6 +389,7 @@ def render_tab_custom_tuner(
                     value=0.0,
                     step=0.05,
                     key="voice_studio_sat_drive",
+                    help="Saturation intensity (0 = clean/transparent; 0.1–0.3 = subtle analog warmth; >0.5 = audible grit — avoid for clean ASR datasets).",
                 )
             with harmonics_b:
                 limiter_ceiling = st.slider(
@@ -352,6 +399,7 @@ def render_tab_custom_tuner(
                     value=-0.1,
                     step=0.1,
                     key="voice_studio_limiter_ceiling",
+                    help="Maximum true-peak output ceiling. Use `-1.0` to `-1.5 dBTP` for streaming/MP3 headroom; `-0.1 dBTP` for maximum loudness.",
                 )
             custom_params = {
                 "highpass_cutoff": highpass_cutoff if highpass_enabled else 0.0,

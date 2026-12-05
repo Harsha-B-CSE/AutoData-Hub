@@ -62,21 +62,25 @@ def _split_bgr_alpha(image_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray | No
 
 def _to_unit_float(bgr: np.ndarray) -> np.ndarray:
     if np.issubdtype(bgr.dtype, np.integer):
-        max_val = float(np.iinfo(bgr.dtype).max)
-        return np.clip(bgr.astype(np.float32) / max_val, 0.0, 1.0)
+        arr = bgr.astype(np.float32)
+        arr /= float(np.iinfo(bgr.dtype).max)
+        np.clip(arr, 0.0, 1.0, out=arr)
+        return arr
     arr = np.nan_to_num(bgr.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0)
     if float(np.max(arr, initial=0.0)) > 1.5:
-        arr = arr / 255.0
-    return np.clip(arr, 0.0, 1.0)
+        arr /= 255.0
+    np.clip(arr, 0.0, 1.0, out=arr)
+    return arr
 
 
 def _restore_dtype(unit_bgr: np.ndarray, target_dtype: np.dtype, alpha: np.ndarray | None) -> np.ndarray:
-    clipped = np.clip(unit_bgr, 0.0, 1.0)
+    np.clip(unit_bgr, 0.0, 1.0, out=unit_bgr)
     if np.issubdtype(target_dtype, np.integer):
-        max_val = float(np.iinfo(target_dtype).max)
-        out_bgr = np.round(clipped * max_val).astype(target_dtype)
+        np.multiply(unit_bgr, float(np.iinfo(target_dtype).max), out=unit_bgr)
+        np.rint(unit_bgr, out=unit_bgr)
+        out_bgr = unit_bgr.astype(target_dtype)
     else:
-        out_bgr = clipped.astype(target_dtype)
+        out_bgr = unit_bgr.astype(target_dtype)
     if alpha is not None:
         return np.dstack([out_bgr, alpha])
     return out_bgr
@@ -140,8 +144,9 @@ def apply_auto_white_balance(
     bgr, alpha = _split_bgr_alpha(image_bgr)
     gains = compute_white_balance_gains(bgr, method=method)
     unit = _to_unit_float(bgr)
-    balanced = np.clip(unit * gains.reshape(1, 1, 3), 0.0, 1.0)
-    return _restore_dtype(balanced, image_bgr.dtype, alpha)
+    unit *= gains.reshape(1, 1, 3)
+    np.clip(unit, 0.0, 1.0, out=unit)
+    return _restore_dtype(unit, image_bgr.dtype, alpha)
 
 
 def apply_color_grading(
@@ -185,17 +190,25 @@ def apply_color_grading(
     gain_vec = np.maximum(gain_vec, 0.0)
 
     unit = _to_unit_float(bgr)
-    lifted = np.clip(unit * (1.0 - lift_vec.reshape(1, 1, 3)) + lift_vec.reshape(1, 1, 3), 0.0, 1.0)
-    graded = np.power(lifted, 1.0 / gamma_vec.reshape(1, 1, 3)) * gain_vec.reshape(1, 1, 3)
-    graded = np.clip(graded, 0.0, 1.0)
+    lift_vec = lift_vec.reshape(1, 1, 3)
+    # In-place ASC CDL transfer: avoids three full-size float buffers per step.
+    unit *= 1.0 - lift_vec
+    unit += lift_vec
+    np.clip(unit, 0.0, 1.0, out=unit)
+    np.power(unit, (1.0 / gamma_vec).reshape(1, 1, 3), out=unit)
+    unit *= gain_vec.reshape(1, 1, 3)
+    np.clip(unit, 0.0, 1.0, out=unit)
 
     if abs(sat_val - 1.0) > 1e-6:
         # Rec.709 luminance weights in BGR order: B=0.0722, G=0.7152, R=0.2126
         luma = (
-            graded[:, :, 0:1] * 0.0722
-            + graded[:, :, 1:2] * 0.7152
-            + graded[:, :, 2:3] * 0.2126
+            unit[:, :, 0:1] * 0.0722
+            + unit[:, :, 1:2] * 0.7152
+            + unit[:, :, 2:3] * 0.2126
         )
-        graded = np.clip(luma + sat_val * (graded - luma), 0.0, 1.0)
+        unit -= luma
+        unit *= sat_val
+        unit += luma
+        np.clip(unit, 0.0, 1.0, out=unit)
 
-    return _restore_dtype(graded, image_bgr.dtype, alpha)
+    return _restore_dtype(unit, image_bgr.dtype, alpha)

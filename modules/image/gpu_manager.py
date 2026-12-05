@@ -56,6 +56,28 @@ def _cuda_autocast() -> Any:
     return torch.cuda.amp.autocast(dtype=torch.float16)
 
 
+# CUDA must sort before every other execution provider.
+_PROVIDER_PRIORITY = {"CUDAExecutionProvider": 0, "CPUExecutionProvider": 1}
+
+
+def _prioritize_providers(providers: Any) -> tuple[str, ...]:
+    """Deduplicate providers and force the GPU ahead of the CPU fallback."""
+    unique = list(dict.fromkeys(str(provider) for provider in providers))
+    return tuple(sorted(unique, key=lambda name: _PROVIDER_PRIORITY.get(name, 99)))
+
+
+def _force_ort_preload() -> bool:
+    return os.getenv("AUTODATA_ORT_PRELOAD_DLLS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _enable_cudnn_benchmark(torch_module: Any) -> None:
+    """Let cuDNN pick the fastest convolution algorithm for fixed input shapes."""
+    try:
+        torch_module.backends.cudnn.benchmark = True
+    except Exception:
+        pass
+
+
 def _probe_vision_execution_context() -> Dict[str, Any]:
     """Discover candidate devices. Only a model session can confirm its providers."""
     cpu_threads = _cpu_thread_budget()
@@ -76,6 +98,7 @@ def _probe_vision_execution_context() -> Dict[str, Any]:
                 torch_error = f"{type(exc).__name__}: {exc}"
         torch_cuda_available = bool(torch.cuda.is_available())
         if torch_cuda_available:
+            _enable_cudnn_benchmark(torch)
             try:
                 properties = torch.cuda.get_device_properties(0)
                 device_name = str(properties.name)
@@ -92,15 +115,23 @@ def _probe_vision_execution_context() -> Dict[str, Any]:
     onnxruntime_error = None
     cuda_providers_loaded = False
     onnx_cuda_available = False
+    preload_dlls_skipped = None
     try:
         import onnxruntime as ort  # type: ignore
 
         available_providers = list(ort.get_available_providers())
         if "CUDAExecutionProvider" in available_providers:
             if hasattr(ort, "preload_dlls"):
-                ort.preload_dlls()
-                # ORT can still reject CUDA when a particular session is constructed.
-                cuda_providers_loaded = True
+                if torch_cuda_available and not _force_ort_preload():
+                    # A CUDA-enabled torch already maps its own CUDA/cuDNN DLLs.
+                    # Preloading a second copy from site-packages can instead load
+                    # mismatched versions and break ONNX Runtime initialization.
+                    preload_dlls_skipped = "torch_cuda_initialized"
+                    cuda_providers_loaded = True
+                else:
+                    ort.preload_dlls()
+                    # ORT can still reject CUDA when a particular session is constructed.
+                    cuda_providers_loaded = True
             onnx_cuda_available = True
     except Exception as exc:
         onnxruntime_error = f"{type(exc).__name__}: {exc}"
@@ -110,6 +141,7 @@ def _probe_vision_execution_context() -> Dict[str, Any]:
         providers.append("CUDAExecutionProvider")
     if "CPUExecutionProvider" in available_providers:
         providers.append("CPUExecutionProvider")
+    providers = list(_prioritize_providers(providers))
 
     cuda_available = torch_cuda_available or onnx_cuda_available
     if onnx_cuda_available and not torch_cuda_available:
@@ -139,6 +171,7 @@ def _probe_vision_execution_context() -> Dict[str, Any]:
         "torch_cuda_available": torch_cuda_available,
         "onnx_cuda_available": onnx_cuda_available,
         "cuda_providers_loaded": cuda_providers_loaded,
+        "preload_dlls_skipped": preload_dlls_skipped,
         "autocast_enabled": torch_cuda_available,
         "autocast_dtype": "float16" if torch_cuda_available else None,
         "autocast_context": _cuda_autocast if torch_cuda_available else _disabled_autocast,
@@ -174,10 +207,19 @@ def _create_onnx_session(
 ) -> Any:
     import onnxruntime as ort  # type: ignore
 
+    providers = _prioritize_providers(providers)
     options = ort.SessionOptions()
     options.intra_op_num_threads = _cpu_thread_budget()
     options.inter_op_num_threads = 1
     options.log_severity_level = 3
+    # Variable-size 720p/4x runs otherwise leave large host arenas committed
+    # after every model call. Grow exactly as requested and do not retain pools.
+    try:
+        options.enable_cpu_mem_arena = False
+        options.enable_mem_pattern = False
+        options.arena_extend_strategy = ort.ArenaExtendStrategy.kSameAsRequested
+    except Exception:
+        pass
     try:
         return ort.InferenceSession(
             model_path, sess_options=options, providers=list(providers),
@@ -210,7 +252,8 @@ def get_vision_inference_session(
 ) -> Any:
     """Reuse a session until its provider order, graph, or external weights change."""
     resolved = Path(model_path).resolve()
-    provider_tuple = tuple(providers)
+    # Normalize before hashing so a CPU-first request cannot evict the GPU session.
+    provider_tuple = _prioritize_providers(providers)
     files = [resolved]
     if external_data is not None:
         files.append((resolved.parent / external_data).resolve())
@@ -254,6 +297,30 @@ def clear_vision_cache() -> None:
     """Clear cached hardware context and ONNX sessions."""
     get_cached_hardware_context.clear()
     _cached_onnx_session.clear()
+
+
+def release_vision_memory(execution_context: Mapping[str, Any] | None = None) -> None:
+    """Drop cached sessions and unused CUDA host/device pools under pressure.
+
+    Safe to call after a ``MemoryError``: it never raises. ONNX sessions are
+    recreated lazily, and hardware discovery remains cached.
+    """
+    try:
+        _cached_onnx_session.clear()
+    except Exception:
+        pass
+    try:
+        import torch  # type: ignore
+
+        if hasattr(torch, "cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+    except Exception:
+        pass
+    import gc
+
+    gc.collect()
 
 
 def move_torch_tensor_to_vision_device(

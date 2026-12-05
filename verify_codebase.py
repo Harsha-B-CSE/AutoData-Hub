@@ -148,11 +148,47 @@ def _check_hardware_and_ux_headers() -> None:
         assert "render_tab_guidance_header(" in text, f"UX header missing in {rel}"
 
 
+def _check_model_registry_and_fallbacks() -> None:
+    import os
+    import tempfile
+
+    from core.model_registry import ExecutionTier, ModelRegistry
+    from modules.image.neural_restoration import run_neural_restoration
+    from modules.voice.denoiser_sota import apply_deepfilternet3_sota
+
+    for key in ("deepfilternet3", "mp_senet", "nafnet", "restormer", "darkir", "real-esrgan", "unknown"):
+        tier = ModelRegistry.resolve_tier(key)
+        assert isinstance(tier, ExecutionTier)
+
+    assert (ROOT / "utils/setup_models.py").is_file()
+
+    # Fallback cascades must operate without crashing when model directories are empty
+    with tempfile.TemporaryDirectory() as tmp:
+        prev_img_dir = os.environ.get("AUTODATA_IMAGE_MODEL_DIR")
+        os.environ["AUTODATA_IMAGE_MODEL_DIR"] = tmp
+        try:
+            img = np.full((32, 32, 3), 100, dtype=np.uint8)
+            vis_res = run_neural_restoration(img, model_name="NAFNet (Fast Denoise/Deblur)", scale_factor=1, device="cpu")
+            assert vis_res["status"] == "fallback"
+            assert vis_res["image_bgr"].shape == img.shape
+        finally:
+            if prev_img_dir is None:
+                os.environ.pop("AUTODATA_IMAGE_MODEL_DIR", None)
+            else:
+                os.environ["AUTODATA_IMAGE_MODEL_DIR"] = prev_img_dir
+
+        audio = np.zeros(1600, dtype=np.float32)
+        voice_res = apply_deepfilternet3_sota(audio, sr=16000, device_ctx={"voice_model_dir": tmp})
+        assert voice_res["status"] == "fallback"
+        assert voice_res["engine_used"] == "Tier1_STFT_Spectral_Gating"
+
+
 def main() -> None:
     _check_directory_integrity()
     _check_math_and_baselines()
     _check_hardware_and_ux_headers()
-    print("ALL VERIFICATION CHECKS PASSED (architecture, math baselines, GPU caching, UX headers).")
+    _check_model_registry_and_fallbacks()
+    print("ALL VERIFICATION CHECKS PASSED (architecture, math baselines, GPU caching, UX headers, model registry).")
 
 
 if __name__ == "__main__":

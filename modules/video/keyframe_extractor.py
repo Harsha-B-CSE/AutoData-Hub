@@ -43,6 +43,14 @@ class ExtractedKeyframe:
     image_bgr: np.ndarray
 
 
+@dataclass(frozen=True)
+class StagedVideoUpload:
+    """An already staged upload; its compressed bytes still count toward the budget."""
+
+    path: Path
+    name: str
+
+
 def _positive_int(value: int, name: str) -> int:
     try:
         value = int(value)
@@ -59,13 +67,14 @@ def open_video_source(
 ) -> Iterator[Tuple[Path, str]]:
     """Stage without cloning uploads; rewind and restore seekable streams."""
     budget = min(_positive_int(memory_budget_bytes, "memory_budget_bytes"), MAX_MEMORY_BUDGET_BYTES)
-    if isinstance(video_source, (str, os.PathLike)):
-        path = Path(video_source)
+    if isinstance(video_source, (str, os.PathLike, StagedVideoUpload)):
+        staged = isinstance(video_source, StagedVideoUpload)
+        path = video_source.path if staged else Path(video_source)
         if not path.is_file():
             raise ValueError(f"Video file does not exist: {path}")
         if not path.stat().st_size:
             raise ValueError("Video payload is empty.")
-        yield path, path.name
+        yield path, video_source.name if staged else path.name
         return
 
     if isinstance(video_source, dict):

@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+import os
 from typing import Any
 
 import numpy as np
 
 from modules.image.color_engine import apply_auto_white_balance, apply_color_grading
+
+
+# Total pixel bytes retained across processed ZIP members before eviction.
+# Each 4x member keeps raw + restored + graded; 512 MiB holds several 720p runs.
+BUFFER_CACHE_LIMIT_BYTES = int(
+    os.environ.get("AUTODATA_IMAGE_BUFFER_CACHE_MB", "512")
+) * 2**20
 
 
 @dataclass(frozen=True)
@@ -77,8 +85,62 @@ class ImagePipelineBuffer:
     def without_grading(self) -> ImagePipelineBuffer:
         return replace(self, graded_bgr=None, grade_settings=None)
 
+    def without_graded_pixels(self) -> ImagePipelineBuffer:
+        """Keep the grade recipe but drop the derived plane; it is cheap to rebuild."""
+        return replace(self, graded_bgr=None)
+
+    def retained_nbytes(self) -> int:
+        return sum(
+            image.nbytes
+            for image in (self.raw_bgr, self.restored_bgr, self.graded_bgr)
+            if image is not None
+        )
+
     def reset_to_raw(self) -> ImagePipelineBuffer:
         return ImagePipelineBuffer(self.raw_bgr)
+
+
+def _enforce_buffer_cache(state: Any, active_name: str) -> None:
+    """Evict derived planes, then whole members, while staying under the cap.
+
+    Evicted members keep their grade/restoration recipe in ``image_recipes`` so
+    the active image can be rebuilt (raw from the upload, grade re-applied) and
+    the UI can honestly report that a neural result must be rerun.
+    """
+    buffers = state.get("image_buffers")
+    if not isinstance(buffers, dict):
+        return
+    limit = max(0, BUFFER_CACHE_LIMIT_BYTES)
+
+    def total() -> int:
+        return sum(buffer.retained_nbytes() for buffer in buffers.values())
+
+    # Stage 1: drop the cheapest-to-rebuild plane on the oldest inactive members.
+    for name, buffer in list(buffers.items()):
+        if total() <= limit:
+            break
+        if name != active_name and buffer.graded_bgr is not None:
+            buffers[name] = buffer.without_graded_pixels()
+
+    if total() <= limit:
+        return
+
+    # Stage 2: release whole inactive members; keep a recipe for re-running.
+    recipes = state.get("image_recipes")
+    if not isinstance(recipes, dict):
+        recipes = {}
+        state["image_recipes"] = recipes
+    for name, buffer in list(buffers.items()):
+        if total() <= limit:
+            break
+        if name == active_name:
+            continue
+        recipes[name] = {
+            "grade_settings": buffer.grade_settings,
+            "metadata": dict(buffer.metadata),
+            "needs_rerun": buffer.restored_bgr is not None,
+        }
+        del buffers[name]
 
 
 def bind_image_buffer(state: Any, buffer: ImagePipelineBuffer, *, selecting: bool = False) -> None:
@@ -96,8 +158,13 @@ def bind_image_buffer(state: Any, buffer: ImagePipelineBuffer, *, selecting: boo
         return
     # Untouched ZIP members can be decoded on demand rather than retaining every raw plane.
     name = state["image_selected_name"]
+    buffers = state["image_buffers"]
     if buffer.restored_bgr is None and buffer.graded_bgr is None:
-        state["image_buffers"].pop(name, None)
+        buffers.pop(name, None)
     else:
-        state["image_buffers"][name] = buffer
+        buffers[name] = buffer
+        recipes = state.get("image_recipes")
+        if isinstance(recipes, dict):
+            recipes.pop(name, None)
+        _enforce_buffer_cache(state, name)
     state.pop("image_export_zip_bytes", None)

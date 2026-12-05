@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from functools import lru_cache
+import json
 import os
 from pathlib import Path
 import time
@@ -14,6 +15,22 @@ from scipy.signal import istft, stft
 
 from modules.voice.audio_loader import downmix_to_mono, resample_audio
 from modules.voice.device_manager import resolve_execution_device
+
+
+# ---------------------------------------------------------------------------
+# Constants for MP-SENet-VB (JacobLinCool/MP-SENet-VB)
+# ---------------------------------------------------------------------------
+_MPSENET_SR = 16_000
+_MPSENET_N_FFT = 400
+_MPSENET_HOP = 100
+_MPSENET_DENSE_CH = 64
+_MPSENET_N_TSBLOCKS = 4
+_MPSENET_BETA = 2.0
+_MPSENET_COMPRESS = 0.3
+_MPSENET_HF_REPO = "JacobLinCool/MP-SENet-VB"
+_MPSENET_HF_WEIGHTS = "model.safetensors"
+_MPSENET_HF_CONFIG = "config.json"
+_MPSENET_HF_BASE = "https://huggingface.co"
 
 
 def apply_high_freq_reconstruction(
@@ -118,19 +135,32 @@ def _resolve_bandwidth_model(device_ctx: dict[str, Any]) -> Path | None:
     if explicit:
         path = Path(str(explicit)).expanduser().resolve()
         return path if path.is_file() else None
-    root_value = os.getenv("AUTODATA_VOICE_MODEL_DIR")
-    root = (
-        Path(root_value).expanduser().resolve()
+    root_value = (
+        device_ctx.get("voice_model_dir")
+        or os.getenv("AUTODATA_VOICE_MODEL_DIR")
+        or os.getenv("AUTODATA_VOICE_MODELS_DIR")
+    )
+    project_root = Path(__file__).resolve().parents[2]
+    roots = (
+        (Path(root_value).expanduser().resolve(),)
         if root_value
-        else Path(__file__).resolve().parents[2] / "models" / "voice"
+        else (
+            project_root / "models" / "voice",
+            project_root / "storage" / "models" / "voice",
+        )
     )
     candidates = (
+        "mp_senet.safetensors",
         "mp_senet.onnx",
         "voicefixer.onnx",
         "mp_senet.pt",
         "voicefixer.torchscript",
     )
-    return next((root / name for name in candidates if (root / name).is_file()), None)
+    for root in roots:
+        match = next((root / name for name in candidates if (root / name).is_file()), None)
+        if match is not None:
+            return match
+    return None
 
 
 def get_bandwidth_model_status(device_ctx: dict | None = None) -> Dict[str, Any]:
@@ -173,6 +203,310 @@ def _normalize_model_output(output: Any, expected_samples: int) -> np.ndarray:
     return np.clip(audio, -1.0, 1.0)
 
 
+
+# ---------------------------------------------------------------------------
+# MP-SENet-VB Architecture (JacobLinCool/MP-SENet-VB, yxlu-0102/MP-SENet)
+# Implemented inline to avoid external model package dependency.
+# Architecture matches all 247 weight keys from model.safetensors strictly.
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=2)
+def _load_mpsenet_model(model_path: str, device: str, modified_ns: int):
+    """Load MP-SENet-VB generator weights into the inline PyTorch architecture."""
+    del modified_ns
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class _DenseBlock(nn.Module):
+        """4-layer dense residual block matching ``*.dense_block.{i}.{1,2,3}`` keys."""
+
+        def __init__(self, dense_channel: int = 64, depth: int = 4):
+            super().__init__()
+            self.dense_block = nn.ModuleList()
+            for i in range(depth):
+                in_ch = dense_channel * (i + 1)
+                self.dense_block.append(
+                    nn.Sequential(
+                        nn.ConstantPad2d((1, 1, 1, 0), value=0.0),
+                        nn.Conv2d(in_ch, dense_channel, kernel_size=(2, 3)),
+                        nn.InstanceNorm2d(dense_channel, affine=True),
+                        nn.PReLU(dense_channel),
+                    )
+                )
+
+        def forward(self, x):
+            skip = x
+            for layer in self.dense_block:
+                out = layer(skip)
+                skip = torch.cat([skip, out], dim=1)
+            return out
+
+    class _SPConvTranspose2d(nn.Module):
+        """Sub-pixel transposed conv doubling frequency resolution."""
+
+        def __init__(self, in_ch: int, out_ch: int, kernel_size=(1, 3), r: int = 2):
+            super().__init__()
+            self.pad = nn.ConstantPad2d((1, 1, 0, 0), value=0.0)
+            self.out_ch = out_ch
+            self.r = r
+            self.conv = nn.Conv2d(in_ch, out_ch * r, kernel_size=kernel_size, stride=(1, 1))
+
+        def forward(self, x):
+            out = self.conv(self.pad(x))
+            batch_size, _, n_frames, n_freq = out.shape
+            out = out.view(batch_size, self.r, self.out_ch, n_frames, n_freq)
+            out = out.permute(0, 2, 3, 4, 1).contiguous()
+            return out.view(batch_size, self.out_ch, n_frames, n_freq * self.r)
+
+    class _GruFfn(nn.Module):
+        """Bidirectional GRU FFN block matching ``*.ffn.gru`` and ``*.ffn.linear``."""
+
+        def __init__(self, channels: int = 64):
+            super().__init__()
+            self.gru = nn.GRU(
+                channels,
+                channels * 2,
+                num_layers=1,
+                batch_first=True,
+                bidirectional=True,
+            )
+            self.linear = nn.Linear(channels * 4, channels)
+
+        def forward(self, x):
+            out, _ = self.gru(x)
+            return self.linear(out)
+
+    class _TransformerBlock(nn.Module):
+        """Attention + BiGRU FFN sub-block matching ``freq_transformer``/``time_transformer``."""
+
+        def __init__(self, channels: int = 64):
+            super().__init__()
+            self.norm1 = nn.LayerNorm(channels)
+            self.attention = nn.MultiheadAttention(channels, num_heads=4, batch_first=True)
+            self.norm2 = nn.LayerNorm(channels)
+            self.ffn = _GruFfn(channels)
+            self.norm3 = nn.LayerNorm(channels)
+
+        def forward(self, x):
+            x1 = self.norm1(x)
+            attn_out, _ = self.attention(x1, x1, x1, need_weights=False)
+            x2 = self.norm2(x + attn_out)
+            ffn_out = self.ffn(x2)
+            return self.norm3(x2 + ffn_out)
+
+    class _TSTransformerBlock(nn.Module):
+        """Time-Frequency dual-axis transformer block."""
+
+        def __init__(self, channels: int = 64):
+            super().__init__()
+            self.time_transformer = _TransformerBlock(channels)
+            self.freq_transformer = _TransformerBlock(channels)
+
+        def forward(self, x):
+            b, c, t, f_bins = x.shape
+            xt = x.permute(0, 3, 2, 1).contiguous().view(b * f_bins, t, c)
+            xt = xt + self.time_transformer(xt)
+            x = xt.view(b, f_bins, t, c).permute(0, 2, 1, 3).contiguous().view(b * t, f_bins, c)
+            xf = x + self.freq_transformer(x)
+            return xf.view(b, t, f_bins, c).permute(0, 3, 1, 2).contiguous()
+
+    class _DenseEncoder(nn.Module):
+        """Encoder downsampling frequency bins by 2x (201 -> 101)."""
+
+        def __init__(self, in_ch: int = 2, dense_ch: int = 64):
+            super().__init__()
+            self.dense_conv_1 = nn.Sequential(
+                nn.Conv2d(in_ch, dense_ch, (1, 1)),
+                nn.InstanceNorm2d(dense_ch, affine=True),
+                nn.PReLU(dense_ch),
+            )
+            self.dense_block = _DenseBlock(dense_ch, depth=4)
+            self.dense_conv_2 = nn.Sequential(
+                nn.Conv2d(dense_ch, dense_ch, (1, 3), stride=(1, 2), padding=(0, 1)),
+                nn.InstanceNorm2d(dense_ch, affine=True),
+                nn.PReLU(dense_ch),
+            )
+
+        def forward(self, x):
+            x = self.dense_conv_1(x)
+            x = self.dense_block(x)
+            return self.dense_conv_2(x)
+
+    class _LearnableSigmoid2d(nn.Module):
+        """Learnable sigmoid matching ``mask_decoder.lsigmoid.slope`` (201, 1)."""
+
+        def __init__(self, in_features: int = 201, beta: float = 2.0):
+            super().__init__()
+            self.beta = float(beta)
+            self.slope = nn.Parameter(torch.ones(in_features, 1))
+
+        def forward(self, x):
+            # x: (B, 1, T, F) or (B, T, F)
+            slope = self.slope.squeeze(-1).view(1, 1, 1, -1)
+            return self.beta * torch.sigmoid(slope * x)
+
+    class _MaskDecoder(nn.Module):
+        """Magnitude mask decoder restoring 201 frequency bins."""
+
+        def __init__(self, dense_ch: int = 64, num_bins: int = 201, beta: float = 2.0):
+            super().__init__()
+            self.dense_block = _DenseBlock(dense_ch, depth=4)
+            self.mask_conv = nn.Sequential(
+                _SPConvTranspose2d(dense_ch, dense_ch, (1, 3), r=2),
+                nn.InstanceNorm2d(dense_ch, affine=True),
+                nn.PReLU(dense_ch),
+                nn.Conv2d(dense_ch, 1, (1, 2)),
+            )
+            self.lsigmoid = _LearnableSigmoid2d(num_bins, beta=beta)
+
+        def forward(self, x):
+            x = self.dense_block(x)
+            x = self.mask_conv(x)
+            return self.lsigmoid(x)
+
+    class _PhaseDecoder(nn.Module):
+        """Wrapped phase decoder predicting unit-circle real/imag components."""
+
+        def __init__(self, dense_ch: int = 64):
+            super().__init__()
+            self.dense_block = _DenseBlock(dense_ch, depth=4)
+            self.phase_conv = nn.Sequential(
+                _SPConvTranspose2d(dense_ch, dense_ch, (1, 3), r=2),
+                nn.InstanceNorm2d(dense_ch, affine=True),
+                nn.PReLU(dense_ch),
+            )
+            self.phase_conv_r = nn.Conv2d(dense_ch, 1, (1, 2))
+            self.phase_conv_i = nn.Conv2d(dense_ch, 1, (1, 2))
+
+        def forward(self, x):
+            x = self.dense_block(x)
+            x = self.phase_conv(x)
+            ip_r = self.phase_conv_r(x)
+            ip_i = self.phase_conv_i(x)
+            return torch.atan2(ip_i, ip_r + 1e-8)
+
+    class MPSENetGenerator(nn.Module):
+        """MP-SENet Generator matching JacobLinCool/MP-SENet-VB keys strictly."""
+
+        def __init__(
+            self,
+            dense_channel: int = 64,
+            n_fft: int = 400,
+            num_tsblocks: int = 4,
+            compress: float = 0.3,
+            beta: float = 2.0,
+        ):
+            super().__init__()
+            self.compress = compress
+            num_bins = n_fft // 2 + 1
+            self.dense_encoder = _DenseEncoder(in_ch=2, dense_ch=dense_channel)
+            self.TSTransformer = nn.ModuleList(
+                [_TSTransformerBlock(dense_channel) for _ in range(num_tsblocks)]
+            )
+            self.mask_decoder = _MaskDecoder(dense_ch=dense_channel, num_bins=num_bins, beta=beta)
+            self.phase_decoder = _PhaseDecoder(dense_ch=dense_channel)
+
+        def forward(self, noisy_mag, noisy_pha):
+            mag_c = torch.pow(noisy_mag.clamp(min=1e-9), self.compress)
+            inp = torch.cat([mag_c, noisy_pha], dim=1)
+            features = self.dense_encoder(inp)
+            for ts_block in self.TSTransformer:
+                features = ts_block(features)
+            mask = self.mask_decoder(features)
+            enh_mag = torch.pow((mag_c * mask).clamp(min=0.0), 1.0 / self.compress)
+            enh_pha = self.phase_decoder(features)
+            return enh_mag, enh_pha
+
+    model = MPSENetGenerator(
+        dense_channel=_MPSENET_DENSE_CH,
+        n_fft=_MPSENET_N_FFT,
+        num_tsblocks=_MPSENET_N_TSBLOCKS,
+        compress=_MPSENET_COMPRESS,
+        beta=_MPSENET_BETA,
+    )
+    try:
+        from safetensors.torch import load_file as _st_load
+        state_dict = _st_load(model_path, device=device)
+    except Exception:
+        state_dict = torch.load(model_path, map_location=device, weights_only=False)
+        if isinstance(state_dict, dict) and "generator" in state_dict:
+            state_dict = state_dict["generator"]
+        elif isinstance(state_dict, dict) and "state_dict" in state_dict:
+            state_dict = state_dict["state_dict"]
+
+    cleaned = {
+        (k[len("generator."):] if k.startswith("generator.") else k): v
+        for k, v in state_dict.items()
+    }
+    model.load_state_dict(cleaned, strict=True)
+    model.to(device).eval()
+    return model
+
+
+def _run_mpsenet_safetensors(
+    model_path: Path,
+    audio: np.ndarray,
+    device_ctx: dict[str, Any],
+) -> np.ndarray:
+    """Run MP-SENet inference from safetensors weights at 16 kHz."""
+    import torch
+
+    if audio.size == 0:
+        return audio.astype(np.float32, copy=False)
+    device = str(device_ctx.get("pytorch_device", device_ctx.get("device", "cpu")))
+    model = _load_mpsenet_model(str(model_path), device, model_path.stat().st_mtime_ns)
+
+    n_fft = _MPSENET_N_FFT
+    hop = _MPSENET_HOP
+    win = torch.hann_window(n_fft, device=device)
+
+    audio_t = torch.from_numpy(np.ascontiguousarray(audio, dtype=np.float32)).to(device)
+    norm_factor = torch.sqrt(torch.tensor(len(audio_t), dtype=torch.float32, device=device) / (audio_t.pow(2).sum() + 1e-9))
+    audio_norm = audio_t * norm_factor
+
+    with torch.no_grad():
+        spec = torch.stft(
+            audio_norm,
+            n_fft=n_fft,
+            hop_length=hop,
+            win_length=n_fft,
+            window=win,
+            center=True,
+            return_complex=True,
+        )  # (F, T)
+        mag = spec.abs().float()
+        pha = spec.angle().float()
+
+        mag_in = mag.T.unsqueeze(0).unsqueeze(0)  # (1, 1, T, F)
+        pha_in = pha.T.unsqueeze(0).unsqueeze(0)  # (1, 1, T, F)
+
+        enh_mag, enh_pha = model(mag_in, pha_in)
+
+        enh_mag_ft = enh_mag.squeeze(0).squeeze(0).T
+        enh_pha_ft = enh_pha.squeeze(0).squeeze(0).T
+        real = enh_mag_ft * torch.cos(enh_pha_ft)
+        imag = enh_mag_ft * torch.sin(enh_pha_ft)
+        enh_spec = torch.complex(real, imag)
+
+        waveform = torch.istft(
+            enh_spec,
+            n_fft=n_fft,
+            hop_length=hop,
+            win_length=n_fft,
+            window=win,
+            center=True,
+            length=audio_t.shape[-1],
+        )
+        waveform = waveform / (norm_factor + 1e-9)
+
+    out = waveform.cpu().numpy().astype(np.float32)
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 1.05:
+        out = out / peak
+    return np.clip(out, -1.0, 1.0)
+
+
 @lru_cache(maxsize=4)
 def _load_bandwidth_onnx(
     model_path: str,
@@ -182,12 +516,24 @@ def _load_bandwidth_onnx(
     del modified_ns
     import onnxruntime as ort  # type: ignore
 
+    providers = tuple(sorted(
+        dict.fromkeys(providers),
+        key=lambda name: 0 if name == "CUDAExecutionProvider" else 1 if name == "CPUExecutionProvider" else 99,
+    ))
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
-    return ort.InferenceSession(
-        model_path, sess_options=options, providers=list(providers)
-    )
+    try:
+        return ort.InferenceSession(
+            model_path, sess_options=options, providers=list(providers)
+        )
+    except Exception:
+        if "CUDAExecutionProvider" not in providers or "CPUExecutionProvider" not in providers:
+            raise
+        # Never lose the enhancement when a CUDA session cannot initialize.
+        return ort.InferenceSession(
+            model_path, sess_options=options, providers=["CPUExecutionProvider"]
+        )
 
 
 def _run_bandwidth_onnx(
@@ -275,6 +621,32 @@ def apply_voicefixer_sota(
     fallback_reason = None
     if model_path is None:
         fallback_reason = "weights_missing"
+    elif model_path.suffix.lower() == ".safetensors":
+        if not context.get("torch_available"):
+            fallback_reason = "pytorch_unavailable"
+        else:
+            try:
+                # MP-SENet-VB operates at 16 kHz; resample if caller provided a different rate.
+                audio_16k = (
+                    resample_audio(audio, int(sr_in), _MPSENET_SR)
+                    if int(sr_in) != _MPSENET_SR
+                    else audio
+                )
+                enh_16k = _run_mpsenet_safetensors(model_path, audio_16k, context)
+                if int(target_sr) != _MPSENET_SR:
+                    enhanced = resample_audio(enh_16k, _MPSENET_SR, int(target_sr))
+                else:
+                    enhanced = enh_16k
+                # Trim / pad to expected length
+                if enhanced.size > expected_samples:
+                    enhanced = enhanced[:expected_samples]
+                elif enhanced.size < expected_samples:
+                    enhanced = np.pad(enhanced, (0, expected_samples - enhanced.size))
+                runtime = "pytorch_mpsenet"
+            except ValueError:
+                fallback_reason = "incompatible_model_contract"
+            except Exception as exc:
+                fallback_reason = f"inference_error:{type(exc).__name__}"
     elif model_path.suffix.lower() == ".onnx":
         if not context.get("onnxruntime_available"):
             fallback_reason = "onnxruntime_unavailable"
@@ -306,13 +678,16 @@ def apply_voicefixer_sota(
         enhanced = apply_high_freq_reconstruction(audio, sr_in, target_sr)
         runtime = "phase_aligned_harmonic_extension"
         status = "fallback"
+        tier_used = "tier1"
     else:
         status = "success"
+        tier_used = "tier2"
     result: Dict[str, Any] = {
         "audio": enhanced,
         "enhanced_audio": enhanced,
         "sample_rate": int(target_sr),
         "status": status,
+        "tier_used": tier_used,
         "model": "MP-SENet / VoiceFixer",
         "model_contract": "end_to_end_waveform_16khz_to_48khz_v1",
         "model_path": str(model_path) if model_path else None,

@@ -261,9 +261,9 @@ def _opencv_fallback(
     model_name: str,
     scale_factor: int,
 ) -> np.ndarray:
-    restored = image_bgr.copy()
+    # bilateralFilter allocates a new plane; an extra input copy only adds pressure.
     restored = apply_bilateral_denoise(
-        restored,
+        image_bgr,
         d=7,
         sigma_color=45.0,
         sigma_space=45.0,
@@ -319,6 +319,254 @@ def _fallback_result(
         "providers": [],
         "model_path": str(_model_root() / MODEL_REGISTRY[model_name]["filename"]),
         "latency_ms": (time.perf_counter() - started) * 1000.0,
+    }
+
+
+class ImageMemoryError(MemoryError):
+    """The requested raster cannot fit in the memory available to this process."""
+
+
+def _available_host_bytes() -> int | None:
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return None
+
+
+def _check_raster_budget(*planes: tuple[int, int, int]) -> None:
+    """Refuse a raster whose concurrent float buffers exceed half the free RAM.
+
+    Estimating before allocating keeps numpy from reaching an exhausted heap,
+    where it cannot even construct the ``_ArrayMemoryError`` it raises.
+    """
+    required = sum(height * width * channels * 4 for height, width, channels in planes)
+    available = _available_host_bytes()
+    if available is not None and required > available / 2:
+        raise ImageMemoryError(
+            f"Restoration needs roughly {required / 2**30:.1f} GiB of working memory, "
+            f"but only {available / 2**30:.1f} GiB is available. Lower the scale "
+            "factor, use a smaller image, or free memory and try again."
+        )
+
+
+def _restore_with_session(
+    session: Any,
+    image_bgr: np.ndarray,
+    scale_factor: int,
+    model_name: str,
+) -> tuple[np.ndarray, Dict[str, Any]]:
+    """Run the graph and return BGR pixels plus geometry metadata.
+
+    Every large temporary lives in this frame. If inference raises, the frame
+    unwinds before a caller can attempt a memory-light fallback, so the two
+    allocation peaks never overlap.
+    """
+    model_input = session.get_inputs()[0]
+    if len(model_input.shape) != 4:
+        raise ValueError("model_input_rank")
+    output_name = session.get_outputs()[0].name
+    input_dtype = np.float16 if "float16" in str(model_input.type) else np.float32
+
+    alpha = image_bgr[:, :, 3] if image_bgr.shape[2] == 4 else None
+    bgr = image_bgr[:, :, :3]
+    original_height, original_width = bgr.shape[:2]
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    def run_tile(tile_rgb: np.ndarray) -> np.ndarray:
+        tile = tile_rgb.astype(input_dtype)
+        tile *= input_dtype(1.0 / 255.0)
+        tensor = np.ascontiguousarray(tile.transpose(2, 0, 1)[None])
+        del tile
+        raw_output = np.asarray(
+            session.run([output_name], {model_input.name: tensor})[0]
+        )
+        del tensor
+        if (
+            raw_output.ndim != 4
+            or raw_output.shape[0] != 1
+            or raw_output.shape[1] != 3
+        ):
+            raise ValueError("model_output_shape")
+        if not np.isfinite(raw_output).all():
+            raise ValueError("model_output_nonfinite")
+        tile_output = raw_output[0].transpose(1, 2, 0).astype(np.float32)
+        del raw_output
+        if float(np.max(tile_output, initial=0.0)) > 2.0:
+            tile_output /= 255.0
+        np.clip(tile_output, 0.0, 1.0, out=tile_output)
+        return tile_output
+
+    input_height = model_input.shape[2]
+    input_width = model_input.shape[3]
+    tiled = isinstance(input_height, int) and isinstance(input_width, int)
+
+    if tiled:
+        overlap = int(MODEL_REGISTRY[model_name].get("tile_overlap", 0))
+        if overlap < 0 or overlap * 2 >= min(input_height, input_width):
+            raise ValueError("invalid_tile_overlap")
+        padded_height = max(original_height, input_height)
+        padded_width = max(original_width, input_width)
+        pad_height = padded_height - original_height
+        pad_width = padded_width - original_width
+        border_mode = (
+            cv2.BORDER_REFLECT_101
+            if original_height > 1 and original_width > 1
+            else cv2.BORDER_REPLICATE
+        )
+        padded_rgb = cv2.copyMakeBorder(
+            rgb, 0, pad_height, 0, pad_width, border_mode
+        )
+        del rgb
+        stride_height = input_height - (2 * overlap)
+        stride_width = input_width - (2 * overlap)
+
+        def tile_positions(length: int, tile_size: int, stride: int) -> list[int]:
+            if length <= tile_size:
+                return [0]
+            positions = list(range(0, length - tile_size + 1, stride))
+            final_position = length - tile_size
+            if positions[-1] != final_position:
+                positions.append(final_position)
+            return positions
+
+        y_positions = tile_positions(padded_rgb.shape[0], input_height, stride_height)
+        x_positions = tile_positions(padded_rgb.shape[1], input_width, stride_width)
+        if len(y_positions) * len(x_positions) > 1_024:
+            raise ValueError("model_tile_limit")
+        first_output = run_tile(padded_rgb[:input_height, :input_width])
+        graph_scale_y = first_output.shape[0] / input_height
+        graph_scale_x = first_output.shape[1] / input_width
+        if (
+            not graph_scale_x.is_integer()
+            or not graph_scale_y.is_integer()
+            or int(graph_scale_x) != int(graph_scale_y)
+        ):
+            raise ValueError("model_output_scale")
+        graph_scale = int(graph_scale_x)
+        output_height = padded_rgb.shape[0] * graph_scale
+        output_width = padded_rgb.shape[1] * graph_scale
+        _check_raster_budget(
+            (output_height, output_width, 3),
+            (output_height, output_width, 1),
+        )
+        output_accumulator = np.zeros(
+            (output_height, output_width, 3), dtype=np.float32
+        )
+        output_weights = np.zeros(
+            (output_height, output_width, 1), dtype=np.float32
+        )
+        for row_index, y1 in enumerate(y_positions):
+            for column_index, x1 in enumerate(x_positions):
+                tile = padded_rgb[
+                    y1:y1 + input_height,
+                    x1:x1 + input_width,
+                ]
+                tile_output = (
+                    first_output
+                    if row_index == 0 and column_index == 0
+                    else run_tile(tile)
+                )
+                oy1 = y1 * graph_scale
+                ox1 = x1 * graph_scale
+                output_accumulator[
+                    oy1:oy1 + tile_output.shape[0],
+                    ox1:ox1 + tile_output.shape[1],
+                ] += tile_output
+                output_weights[
+                    oy1:oy1 + tile_output.shape[0],
+                    ox1:ox1 + tile_output.shape[1],
+                ] += 1.0
+        del first_output, padded_rgb
+        np.maximum(output_weights, 1.0, out=output_weights)
+        output_accumulator /= output_weights
+        del output_weights
+        output_crop = output_accumulator[
+            :original_height * graph_scale,
+            :original_width * graph_scale,
+        ]
+        del output_accumulator
+    else:
+        spatial_multiple = int(MODEL_REGISTRY[model_name].get("spatial_multiple", 1))
+        minimum_size = int(
+            MODEL_REGISTRY[model_name].get("minimum_size", spatial_multiple)
+        )
+        padded_height = max(
+            minimum_size,
+            ((original_height + spatial_multiple - 1) // spatial_multiple)
+            * spatial_multiple,
+        )
+        padded_width = max(
+            minimum_size,
+            ((original_width + spatial_multiple - 1) // spatial_multiple)
+            * spatial_multiple,
+        )
+        pad_height = padded_height - original_height
+        pad_width = padded_width - original_width
+        if pad_height or pad_width:
+            border_mode = (
+                cv2.BORDER_REFLECT_101
+                if original_height > 1 and original_width > 1
+                else cv2.BORDER_REPLICATE
+            )
+            inference_rgb = cv2.copyMakeBorder(
+                rgb, 0, pad_height, 0, pad_width, border_mode
+            )
+        else:
+            inference_rgb = rgb
+        output_float = run_tile(inference_rgb)
+        del inference_rgb
+        padded_scale_y = output_float.shape[0] / (original_height + pad_height)
+        padded_scale_x = output_float.shape[1] / (original_width + pad_width)
+        if abs(padded_scale_x - padded_scale_y) > 1e-6:
+            raise ValueError("model_output_scale")
+        graph_scale = max(1, int(round(padded_scale_x)))
+        output_crop = output_float[
+            :original_height * graph_scale,
+            :original_width * graph_scale,
+        ]
+        del output_float
+
+    expected_native_scale = int(
+        MODEL_REGISTRY[model_name].get("native_scale", graph_scale)
+    )
+    if graph_scale != expected_native_scale:
+        raise ValueError("native_scale_mismatch")
+
+    # In-place quantization replaces the former three extra full-frame copies
+    # (round, multiply, astype) with a single uint8 allocation.
+    output_crop *= 255.0
+    np.rint(output_crop, out=output_crop)
+    np.clip(output_crop, 0.0, 255.0, out=output_crop)
+    output = output_crop.astype(np.uint8)
+    del output_crop
+    restored_bgr = cv2.cvtColor(output, cv2.COLOR_RGB2BGR)
+    del output
+
+    target_size = (original_width * scale_factor, original_height * scale_factor)
+    if restored_bgr.shape[1::-1] != target_size:
+        resized = cv2.resize(
+            restored_bgr, target_size, interpolation=cv2.INTER_LANCZOS4
+        )
+        del restored_bgr
+        restored_bgr = resized
+    if alpha is not None:
+        resized_alpha = cv2.resize(
+            alpha, target_size, interpolation=cv2.INTER_LINEAR
+        )
+        combined = np.dstack([restored_bgr, resized_alpha])
+        del restored_bgr, resized_alpha
+        restored_bgr = combined
+
+    return restored_bgr, {
+        "graph_scale": graph_scale,
+        "native_scale": expected_native_scale,
+        "post_resized": scale_factor != expected_native_scale,
+        "tiled": tiled,
+        "tile_overlap": (
+            int(MODEL_REGISTRY[model_name].get("tile_overlap", 0)) if tiled else 0
+        ),
     }
 
 
@@ -393,205 +641,9 @@ def run_neural_restoration(
             providers,
             external_data=MODEL_REGISTRY[model_name].get("external_data"),
         )
-        model_input = session.get_inputs()[0]
-        if len(model_input.shape) != 4:
-            raise ValueError("model_input_rank")
-
-        alpha = image_bgr[:, :, 3] if image_bgr.shape[2] == 4 else None
-        bgr = image_bgr[:, :, :3]
-        original_height, original_width = bgr.shape[:2]
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
-        input_height = model_input.shape[2]
-        input_width = model_input.shape[3]
-        output_name = session.get_outputs()[0].name
-        input_dtype = (
-            np.float16 if "float16" in str(model_input.type) else np.float32
+        restored_bgr, geometry = _restore_with_session(
+            session, image_bgr, scale_factor, model_name
         )
-
-        def run_tile(tile_rgb: np.ndarray) -> np.ndarray:
-            tensor = np.ascontiguousarray(
-                tile_rgb.astype(input_dtype).transpose(2, 0, 1)[None]
-                / input_dtype(255.0)
-            )
-            raw_output = np.asarray(
-                session.run([output_name], {model_input.name: tensor})[0]
-            )
-            if (
-                raw_output.ndim != 4
-                or raw_output.shape[0] != 1
-                or raw_output.shape[1] != 3
-            ):
-                raise ValueError("model_output_shape")
-            if not np.isfinite(raw_output).all():
-                raise ValueError("model_output_nonfinite")
-            tile_output = raw_output[0].transpose(1, 2, 0).astype(np.float32)
-            if float(np.max(tile_output, initial=0.0)) > 2.0:
-                tile_output = tile_output / 255.0
-            return np.clip(tile_output, 0.0, 1.0)
-
-        tiled = isinstance(input_height, int) and isinstance(input_width, int)
-        if tiled:
-            overlap = int(MODEL_REGISTRY[model_name].get("tile_overlap", 0))
-            if overlap < 0 or overlap * 2 >= min(input_height, input_width):
-                raise ValueError("invalid_tile_overlap")
-            padded_height = max(original_height, input_height)
-            padded_width = max(original_width, input_width)
-            pad_height = padded_height - original_height
-            pad_width = padded_width - original_width
-            border_mode = (
-                cv2.BORDER_REFLECT_101
-                if original_height > 1 and original_width > 1
-                else cv2.BORDER_REPLICATE
-            )
-            padded_rgb = cv2.copyMakeBorder(
-                rgb,
-                0,
-                pad_height,
-                0,
-                pad_width,
-                border_mode,
-            )
-            stride_height = input_height - (2 * overlap)
-            stride_width = input_width - (2 * overlap)
-
-            def tile_positions(length: int, tile_size: int, stride: int) -> list[int]:
-                if length <= tile_size:
-                    return [0]
-                positions = list(range(0, length - tile_size + 1, stride))
-                final_position = length - tile_size
-                if positions[-1] != final_position:
-                    positions.append(final_position)
-                return positions
-
-            y_positions = tile_positions(
-                padded_rgb.shape[0], input_height, stride_height
-            )
-            x_positions = tile_positions(
-                padded_rgb.shape[1], input_width, stride_width
-            )
-            if len(y_positions) * len(x_positions) > 1_024:
-                raise ValueError("model_tile_limit")
-            first_output = run_tile(padded_rgb[:input_height, :input_width])
-            graph_scale_y = first_output.shape[0] / input_height
-            graph_scale_x = first_output.shape[1] / input_width
-            if (
-                not graph_scale_x.is_integer()
-                or not graph_scale_y.is_integer()
-                or int(graph_scale_x) != int(graph_scale_y)
-            ):
-                raise ValueError("model_output_scale")
-            graph_scale = int(graph_scale_x)
-            output_accumulator = np.zeros(
-                (
-                    padded_rgb.shape[0] * graph_scale,
-                    padded_rgb.shape[1] * graph_scale,
-                    3,
-                ),
-                dtype=np.float32,
-            )
-            output_weights = np.zeros(
-                output_accumulator.shape[:2] + (1,), dtype=np.float32
-            )
-            for row_index, y1 in enumerate(y_positions):
-                for column_index, x1 in enumerate(x_positions):
-                    tile = padded_rgb[
-                        y1:y1 + input_height,
-                        x1:x1 + input_width,
-                    ]
-                    tile_output = (
-                        first_output
-                        if row_index == 0 and column_index == 0
-                        else run_tile(tile)
-                    )
-                    oy1 = y1 * graph_scale
-                    ox1 = x1 * graph_scale
-                    output_accumulator[
-                        oy1:oy1 + tile_output.shape[0],
-                        ox1:ox1 + tile_output.shape[1],
-                    ] += tile_output
-                    output_weights[
-                        oy1:oy1 + tile_output.shape[0],
-                        ox1:ox1 + tile_output.shape[1],
-                    ] += 1.0
-            output_float = output_accumulator / np.maximum(output_weights, 1.0)
-            output_float = output_float[
-                :original_height * graph_scale,
-                :original_width * graph_scale,
-            ]
-        else:
-            spatial_multiple = int(
-                MODEL_REGISTRY[model_name].get("spatial_multiple", 1)
-            )
-            minimum_size = int(
-                MODEL_REGISTRY[model_name].get("minimum_size", spatial_multiple)
-            )
-            padded_height = max(
-                minimum_size,
-                ((original_height + spatial_multiple - 1) // spatial_multiple)
-                * spatial_multiple,
-            )
-            padded_width = max(
-                minimum_size,
-                ((original_width + spatial_multiple - 1) // spatial_multiple)
-                * spatial_multiple,
-            )
-            pad_height = padded_height - original_height
-            pad_width = padded_width - original_width
-            if pad_height or pad_width:
-                border_mode = (
-                    cv2.BORDER_REFLECT_101
-                    if original_height > 1 and original_width > 1
-                    else cv2.BORDER_REPLICATE
-                )
-                inference_rgb = cv2.copyMakeBorder(
-                    rgb,
-                    0,
-                    pad_height,
-                    0,
-                    pad_width,
-                    border_mode,
-                )
-            else:
-                inference_rgb = rgb
-            output_float = run_tile(inference_rgb)
-            padded_scale_y = output_float.shape[0] / inference_rgb.shape[0]
-            padded_scale_x = output_float.shape[1] / inference_rgb.shape[1]
-            if abs(padded_scale_x - padded_scale_y) > 1e-6:
-                raise ValueError("model_output_scale")
-            graph_scale = max(1, int(round(padded_scale_x)))
-            output_float = output_float[
-                :original_height * graph_scale,
-                :original_width * graph_scale,
-            ]
-
-        expected_native_scale = int(
-            MODEL_REGISTRY[model_name].get("native_scale", graph_scale)
-        )
-        if graph_scale != expected_native_scale:
-            raise ValueError("native_scale_mismatch")
-
-        output = np.round(output_float * 255.0).astype(np.uint8)
-        restored_bgr = cv2.cvtColor(output, cv2.COLOR_RGB2BGR)
-
-        target_size = (
-            original_width * scale_factor,
-            original_height * scale_factor,
-        )
-        if restored_bgr.shape[1::-1] != target_size:
-            restored_bgr = cv2.resize(
-                restored_bgr,
-                target_size,
-                interpolation=cv2.INTER_LANCZOS4,
-            )
-        if alpha is not None:
-            resized_alpha = cv2.resize(
-                alpha,
-                target_size,
-                interpolation=cv2.INTER_LINEAR,
-            )
-            restored_bgr = np.dstack([restored_bgr, resized_alpha])
-
         # ORT can change providers during session creation or on the first run.
         actual_providers = list(session.get_providers())
         primary_provider = actual_providers[0] if actual_providers else "unavailable"
@@ -616,18 +668,24 @@ def run_neural_restoration(
             "provider_fallback": provider_fallback,
             "device_name": model_status["device_name"] if actual_device == "cuda" else "CPU Host",
             "execution_provider": primary_provider,
-            "graph_scale": graph_scale,
-            "native_scale": expected_native_scale,
-            "post_resized": scale_factor != expected_native_scale,
-            "tiled": tiled,
-            "tile_overlap": (
-                int(MODEL_REGISTRY[model_name].get("tile_overlap", 0))
-                if tiled
-                else 0
-            ),
+            **geometry,
             "model_path": str(model_path),
             "latency_ms": (time.perf_counter() - started) * 1000.0,
         }
+    except ImageMemoryError:
+        # A deliberate budget refusal must not trigger another large allocation.
+        raise
+    except MemoryError:
+        # The helper's frame has unwound, releasing the neural buffers, so this
+        # compact path can succeed where the neural accumulation could not.
+        return _fallback_result(
+            image_bgr,
+            model_name,
+            scale_factor,
+            device,
+            "out_of_memory",
+            started,
+        )
     except Exception as exc:
         return _fallback_result(
             image_bgr,

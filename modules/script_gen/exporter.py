@@ -27,6 +27,7 @@ import csv
 import datetime
 import hashlib
 import io
+import json
 import os
 import re
 import textwrap
@@ -126,6 +127,11 @@ def _deduplicate_imports(snippets: List[str]) -> Tuple[List[str], List[str]]:
 # ---------------------------------------------------------------------------
 
 
+def _source_label(value: str) -> str:
+    """Keep labels inside a docstring or a single comment, never in executable code."""
+    return json.dumps(str(value), ensure_ascii=False)[1:-1]
+
+
 class PipelineScriptGenerator:
     """
     Compiles TransformationAction objects into a self-contained pipeline.py.
@@ -176,7 +182,8 @@ Run: python pipeline.py
         str : Complete Python source code of the pipeline script.
         """
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        chain_str = " → ".join(version_chain or ["v0_raw", "v1_privacy", "v2_imputed", "v3_anomaly"])
+        chain_str = " → ".join(map(str, version_chain or [])) or "not recorded"
+        input_csv_path, output_csv_path = str(input_csv_path), str(output_csv_path)
 
         # Sort actions by step_id for deterministic ordering
         sorted_actions = sorted(actions, key=lambda a: a.step_id)
@@ -213,15 +220,16 @@ Run: python pipeline.py
         lines.append(
             self.SCRIPT_HEADER.format(
                 timestamp=ts,
-                dataset_name=dataset_name,
-                version_chain=chain_str,
+                dataset_name=_source_label(dataset_name),
+                version_chain=_source_label(chain_str),
             )
         )
 
         # Consolidated imports block
         lines.append("# ── IMPORTS ─────────────────────────────────────────────────────")
         lines.append("import pandas as pd")
-        lines.append("import numpy as np")
+        if module_sections:
+            lines.append("import numpy as np")
         for imp in import_lines:
             if imp not in ("import pandas as pd", "import numpy as np"):
                 lines.append(imp)
@@ -247,10 +255,11 @@ Run: python pipeline.py
         module_body_idx = 0
         for module, section_entries in module_sections.items():
             display = module_display.get(module, f"MODULE — {module.upper()}")
-            lines.append(f"# ── {display} {'─' * max(0, 65 - len(display))}")
+            lines.append(f"# ── {_source_label(display)} {'─' * max(0, 65 - len(display))}")
 
             for step_id, action_type, snippet in section_entries:
-                lines.append(f"# Step {step_id}: {action_type.replace('_', ' ').title()}")
+                label = f"Step {step_id}: {action_type.replace('_', ' ').title()}"
+                lines.append(f"# {_source_label(label)}")
                 # Use deduplicated body (no repeated imports)
                 _, body_blocks_local = _deduplicate_imports([snippet])
                 body = body_blocks_local[0].strip()
@@ -263,11 +272,14 @@ Run: python pipeline.py
         # Save output
         lines.append("# ── OUTPUT ───────────────────────────────────────────────────────")
         lines.append(f"df.to_csv({output_csv_path!r}, index=False)")
-        lines.append(f'print(f"Cleaned dataset saved to: {output_csv_path}")')
+        lines.append(f"print('Cleaned dataset saved to:', {output_csv_path!r})")
         lines.append(f'print(f"Final shape: {{df.shape[0]}} rows x {{df.shape[1]}} columns")')
         lines.append("")
 
-        return "\n".join(lines)
+        source = "\n".join(lines)
+        if validate_snippets:
+            validate_code(source)  # Check the assembled result after import deduplication, too.
+        return source
 
     def write(
         self,
@@ -348,6 +360,10 @@ class PDFReportGenerator:
         version_chain: Optional[List[str]] = None,
         audit_logs: Optional[List[str]] = None,
         output_dir: Optional[str] = None,
+        *,
+        dataset_version: Optional[str] = None,
+        dataset_shape: Optional[Tuple[int, int]] = None,
+        missing_stages: Sequence[str] = (),
     ) -> DeliverableArtifact:
         """
         Generates and saves audit_report.pdf.
@@ -366,11 +382,17 @@ class PDFReportGenerator:
             Combined audit log strings from all modules.
         output_dir : Optional[str]
             Override output directory path.
+        dataset_version, dataset_shape
+            Label and dimensions of the resolved export dataset, if available.
+        missing_stages : Sequence[str]
+            Unreported stages. A nonempty list produces a partial, summary-only PDF.
 
         Returns
         -------
         DeliverableArtifact with SHA-256 checksum.
         """
+        from numbers import Real
+
         try:
             from reportlab.lib import colors
             from reportlab.lib.pagesizes import A4
@@ -389,13 +411,14 @@ class PDFReportGenerator:
 
         out_dir = Path(output_dir) if output_dir else _ensure_output_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / "audit_report.pdf"
+        out_path = out_dir / ("partial_audit_report.pdf" if missing_stages else "audit_report.pdf")
 
         ts_str = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        chain_str = " -> ".join(version_chain or ["v0_raw", "v1_privacy", "v2_imputed", "v3_anomaly"])
+        title = "Partial Pipeline Execution Audit Report" if missing_stages else "Pipeline Execution Audit Report"
 
         doc = SimpleDocTemplate(
             str(out_path),
+            title=title,
             pagesize=A4,
             rightMargin=1.8 * cm,
             leftMargin=1.8 * cm,
@@ -517,17 +540,23 @@ class PDFReportGenerator:
         # ── TITLE PAGE ──────────────────────────────────────────────────────
         story.append(Spacer(1, 1 * cm))
         story.append(Paragraph("AutoData-Hub", h1_style))
-        story.append(Paragraph("Pipeline Execution Audit Report", h2_style))
+        story.append(Paragraph(title, h2_style))
         story.append(HRFlowable(width="100%", thickness=1, color=rule_color))
         story.append(Spacer(1, 0.4 * cm))
 
         raw_meta_data = [
             ["Dataset", dataset_name],
+            ["Reported Version", dataset_version or "Not recorded"],
+            ["Dataset Shape", (f"{dataset_shape[0]:,} rows x {dataset_shape[1]:,} columns"
+                               if dataset_shape is not None else "Unavailable")],
             ["Generated At", ts_str],
-            ["Version Chain", chain_str],
+            ["Version Chain", " -> ".join(version_chain or ()) or "Not recorded"],
             ["Total Actions", str(len(actions))],
             ["Modules Executed", str(len(module_results))],
+            ["Audit Log Entries", str(len(audit_logs or []))],
         ]
+        if missing_stages:
+            raw_meta_data.append(["Results Not Recorded", ", ".join(missing_stages)])
         meta_data = [
             [_cell(label, table_label_style), _cell(value)]
             for label, value in raw_meta_data
@@ -549,13 +578,15 @@ class PDFReportGenerator:
             # Pick the most informative single key metric
             key_metric = "-"
             metrics = mr.metrics or {}
-            if "quality_score" in metrics:
+            if isinstance(metrics.get("quality_score"), Real):
                 key_metric = f"Quality: {metrics['quality_score']:.1f}/100"
-            elif "n_anomalies" in metrics:
-                key_metric = f"Anomalies: {metrics['n_anomalies']} ({metrics.get('anomaly_rate_pct', 0):.1f}%)"
-            elif "n_missing_imputed" in metrics:
+            elif isinstance(metrics.get("n_anomalies"), Real):
+                key_metric = f"Anomalies: {metrics['n_anomalies']}"
+                if isinstance(metrics.get("anomaly_rate_pct"), Real):
+                    key_metric += f" ({metrics['anomaly_rate_pct']:.1f}%)"
+            elif isinstance(metrics.get("n_missing_imputed"), Real):
                 key_metric = f"Imputed: {metrics['n_missing_imputed']}"
-            elif "pii_columns_detected" in metrics:
+            elif isinstance(metrics.get("pii_columns_detected"), Real):
                 key_metric = f"PII cols: {metrics['pii_columns_detected']}"
 
             status_str = mr.status.value.upper()
@@ -591,7 +622,7 @@ class PDFReportGenerator:
 
         sorted_actions = sorted(actions, key=lambda a: a.step_id)
         for action in sorted_actions:
-            cols_str = ", ".join(action.target_columns[:4])
+            cols_str = ", ".join(map(str, action.target_columns[:4]))
             if len(action.target_columns) > 4:
                 cols_str += f" +{len(action.target_columns) - 4} more"
             action_rows.append([
@@ -615,12 +646,34 @@ class PDFReportGenerator:
         story.append(Spacer(1, 0.6 * cm))
 
         # ── PER-MODULE METRIC DETAILS ────────────────────────────────────────
-        story.append(Paragraph("3. Per-Module Metric Details", h2_style))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color))
+        if missing_stages:
+            story.append(Paragraph(
+                "This partial report includes recorded stage summaries and action metadata only. "
+                "Detailed metrics, issues and free-text audit entries are omitted.", body_style
+            ))
+        else:
+            story.append(Paragraph("3. Per-Module Metric Details", h2_style))
+            story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color))
 
-        for mr in module_results:
+        def _metric_cells(metrics, prefix=""):
+            # Never stringify an opaque table, record list or nested sample payload.
+            for key, value in metrics.items():
+                name = str(key).lower()
+                if name in {"columns", "samples", "rows", "raw_rows", "records", "flagged_records"} or name.startswith("sample_"):
+                    continue
+                label = f"{prefix}.{key}" if prefix else str(key)
+                if isinstance(value, dict):
+                    yield from _metric_cells(value, label)
+                elif isinstance(value, (list, tuple)):
+                    if (name in {"all_null_columns", "zero_variance_columns", "active_algorithms"}
+                            or prefix == "pii_findings") and all(isinstance(v, (str, Real)) for v in value):
+                        yield [_cell(label), _cell(str(value)[:160])]
+                elif value is None or isinstance(value, (str, Real)):
+                    yield [_cell(label), _cell(str(value)[:160])]
+
+        for mr in (() if missing_stages else module_results):
             story.append(Spacer(1, 0.3 * cm))
-            module_title = mr.module_name.replace("_", " ").title()
+            module_title = xml_escape(mr.module_name.replace("_", " ").title())
             story.append(Paragraph(f"Module: {module_title} ({mr.status.value.upper()})", h2_style))
 
             if mr.metrics:
@@ -628,26 +681,7 @@ class PDFReportGenerator:
                     _cell("Metric", table_header_style),
                     _cell("Value", table_header_style),
                 ]]
-                excluded_metric_keys = {
-                    "columns",
-                    "sample_values",
-                    "sample_matches",
-                }
-                for key, val in mr.metrics.items():
-                    if str(key).lower() in excluded_metric_keys:
-                        continue
-                    if isinstance(val, dict):
-                        for sub_key, sub_val in val.items():
-                            if str(sub_key).lower() in excluded_metric_keys:
-                                continue
-                            metric_rows.append([
-                                _cell(f"{key}.{sub_key}"),
-                                _cell(str(sub_val)[:160]),
-                            ])
-                    elif isinstance(val, (list, tuple)):
-                        metric_rows.append([_cell(key), _cell(str(val)[:160])])
-                    else:
-                        metric_rows.append([_cell(key), _cell(str(val))])
+                metric_rows.extend(_metric_cells(mr.metrics))
 
                 metric_table = Table(
                     metric_rows,
@@ -663,34 +697,35 @@ class PDFReportGenerator:
                 for issue in mr.issues:
                     story.append(Paragraph(f"- {xml_escape(str(issue)[:200])}", mono_style))
 
-        story.append(PageBreak())
-
         # ── AUDIT TRAIL LOG ──────────────────────────────────────────────────
-        story.append(Paragraph("4. Full Audit Trail Log", h2_style))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color))
-        story.append(Spacer(1, 0.2 * cm))
+        if not missing_stages:
+            story.append(PageBreak())
+            story.append(Paragraph("4. Full Audit Trail Log", h2_style))
+            story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color))
+            story.append(Spacer(1, 0.2 * cm))
 
-        combined_logs = audit_logs or []
-        if combined_logs:
-            for i, entry in enumerate(combined_logs[:500]):  # cap at 500 lines
-                truncated = xml_escape(str(entry)[:200])
-                story.append(Paragraph(truncated, mono_style))
+            combined_logs = audit_logs or []
+            for entry in combined_logs[:500]:
+                text = str(entry)
+                # The imputer's mode log contains a literal source cell, not just its strategy.
+                if "[IMPUTATION] Imputed column " in text and " using Mode (" in text:
+                    text = text.partition(" using Mode (")[0] + " using Mode."
+                story.append(Paragraph(xml_escape(text[:200]), mono_style))
             if len(combined_logs) > 500:
                 story.append(Paragraph(
                     f"... {len(combined_logs) - 500} additional log entries truncated.", caption_style
                 ))
-        else:
-            story.append(Paragraph("No audit log entries recorded.", body_style))
+            if not combined_logs:
+                story.append(Paragraph("No audit log entries recorded.", body_style))
 
         story.append(Spacer(1, 0.6 * cm))
 
         # ── INTEGRITY CHECKSUMS PLACEHOLDER ─────────────────────────────────
-        story.append(Paragraph("5. Artifact Integrity", h2_style))
+        story.append(Paragraph(f"{3 if missing_stages else 5}. Artifact Integrity", h2_style))
         story.append(HRFlowable(width="100%", thickness=0.5, color=rule_color))
         story.append(Spacer(1, 0.2 * cm))
         story.append(Paragraph(
-            "SHA-256 checksums are recorded after artifact generation and stored "
-            "alongside each deliverable in the output/ directory.",
+            "The exporter calculates a SHA-256 checksum from the finished PDF.",
             body_style,
         ))
 
@@ -724,7 +759,7 @@ class PDFReportGenerator:
         created_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         return DeliverableArtifact(
-            filename="audit_report.pdf",
+            filename=out_path.name,
             filepath=str(out_path),
             size_bytes=size,
             sha256=sha,
@@ -798,6 +833,10 @@ def export_audit_pdf(
     version_chain: Optional[List[str]] = None,
     audit_logs: Optional[List[str]] = None,
     output_dir: Optional[str] = None,
+    *,
+    dataset_version: Optional[str] = None,
+    dataset_shape: Optional[Tuple[int, int]] = None,
+    missing_stages: Sequence[str] = (),
 ) -> DeliverableArtifact:
     """
     Generates and saves the audit_report.pdf.
@@ -816,6 +855,10 @@ def export_audit_pdf(
         Combined audit log strings from all modules.
     output_dir : Optional[str]
         Override output directory. Defaults to ./output/.
+    dataset_version, dataset_shape
+        Label and dimensions of the resolved dataset.
+    missing_stages : Sequence[str]
+        Unreported stages to identify on a partial PDF.
 
     Returns
     -------
@@ -829,4 +872,7 @@ def export_audit_pdf(
         version_chain=version_chain,
         audit_logs=audit_logs,
         output_dir=output_dir,
+        dataset_version=dataset_version,
+        dataset_shape=dataset_shape,
+        missing_stages=missing_stages,
     )

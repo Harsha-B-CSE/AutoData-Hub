@@ -68,6 +68,11 @@ def _render_voting_controls() -> tuple[str, str, float, list, bool, bool]:
                 else 1
             ),
             key="anomaly_threshold_mode",
+            help=(
+                "**What it does:** Decides how ensemble outlier probabilities convert into binary anomaly flags.\n\n"
+                "**When to use Adaptive 3-Sigma EVT:** Default for almost all real datasets — automatically adapts to clean vs. noisy score tails without forcing false positives.\n\n"
+                "**When to use Fixed Quantile Ratio:** Only when you know or require an exact top percentage (e.g. top 5% anomalies) for capacity-limited review."
+            ),
         )
     with col2:
         mitigation_label = st.radio(
@@ -80,6 +85,11 @@ def _render_voting_controls() -> tuple[str, str, float, list, bool, bool]:
                 else 1
             ),
             key="anomaly_mitigation_strategy",
+            help=(
+                "**What it does:** Chooses how flagged outliers are treated to produce `v3_clean`.\n\n"
+                "**When to use Quantile Capping (Winsorization):** Keeps every row intact and clips extreme numeric spikes to reviewed Q01/Q99 bounds — safe default for ML training.\n\n"
+                "**When to use Row Deletion (Pruning):** Only when anomalies represent corrupted/duplicate sensor records that should never appear in downstream statistics."
+            ),
         )
 
     with st.expander("Detector Selection", expanded=False):
@@ -89,7 +99,13 @@ def _render_voting_controls() -> tuple[str, str, float, list, bool, bool]:
             options=algo_options,
             default=st.session_state.get("cfg_anomaly_algos", algo_options),
             key="anomaly_algo_multiselect",
-            help="Select which algorithms participate in the ensemble.",
+            help=(
+                "**What it does:** Picks which unsupervised detectors vote in the consensus ensemble (majority ≥ 2 votes reduces false alarms).\n\n"
+                "- **isolation_forest:** Fast global outlier tree splits — great for high-dimensional data.\n"
+                "- **lof (Local Outlier Factor):** Finds local density anomalies — great for clustered data.\n"
+                "- **one_class_svm:** Margin boundary detector — thorough on small/medium datasets, slower above ~20k rows.\n\n"
+                "**When NOT to disable detectors:** Keep at least 2–3 enabled for consensus stability; uncheck `one_class_svm` only on very large datasets for speed."
+            ),
         )
         st.session_state["cfg_anomaly_algos"] = selected_algos
 
@@ -112,7 +128,11 @@ def _render_voting_controls() -> tuple[str, str, float, list, bool, bool]:
         value=float(st.session_state.get("cfg_contamination", 0.05)),
         format="%.2f",
         disabled=threshold_mode == "adaptive_3sigma",
-        help="Used only by Fixed Quantile Ratio mode.",
+        help=(
+            "**What it does:** Sets the exact top fraction of rows flagged as anomalous when **Fixed Quantile Ratio** is selected (inactive under Adaptive 3-Sigma).\n\n"
+            "**When to raise (0.10–0.30):** Noisy industrial/IoT logs with known high corruption rates.\n\n"
+            "**When to lower (0.01–0.03) or avoid:** Clean financial/medical data where aggressive thresholds discard rare valid events."
+        ),
         key="anomaly_contamination",
     )
     st.session_state["cfg_contamination"] = contamination

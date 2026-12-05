@@ -66,12 +66,24 @@ def render_tab_export(uploaded_file) -> None:
                 "Custom",
             ],
             key="image_export_resolution",
+            help=(
+                "**What it does:** Standardizes output canvas dimensions using aspect-preserving letterbox padding (never stretches/distorts).\n\n"
+                "- **224×224:** ImageNet/ResNet/ViT classification training.\n"
+                "- **512×512 / 1024×1024:** Diffusion, detection, or high-res datasets.\n"
+                "- **Custom:** Exact width/height for custom model input shapes."
+            ),
         )
     with control2:
         output_format = st.selectbox(
             "Output Format",
             options=[".png", ".jpg", ".webp"],
             key="image_export_format",
+            help=(
+                "**What it does:** Chooses output file encoding.\n\n"
+                "- **.png:** Lossless — use for segmentation masks, OCR, or archival quality.\n"
+                "- **.jpg:** Smallest widely compatible lossy format — best for large RGB photo datasets.\n"
+                "- **.webp:** Modern high-efficiency compression — smallest footprint for web/ML."
+            ),
         )
 
     if resolution == "Custom":
@@ -84,6 +96,7 @@ def render_tab_export(uploaded_file) -> None:
                 value=512,
                 step=1,
                 key="image_export_width",
+                help="Target canvas width in pixels (1–16384).",
             )
         )
         target_height = int(
@@ -94,6 +107,7 @@ def render_tab_export(uploaded_file) -> None:
                 value=512,
                 step=1,
                 key="image_export_height",
+                help="Target canvas height in pixels (1–16384).",
             )
         )
     else:
@@ -104,11 +118,21 @@ def render_tab_export(uploaded_file) -> None:
         "Resize Interpolation",
         options=["lanczos", "bicubic", "bilinear", "nearest"],
         key="image_export_interpolation",
+        help=(
+            "**What it does:** Resampling kernel used during resizing.\n\n"
+            "- **lanczos / bicubic:** Sharpest photo downscaling/upscaling.\n"
+            "- **bilinear:** Fast smooth scaling.\n"
+            "- **nearest:** Preserves exact pixel class IDs — ONLY use for segmentation masks or pixel art; never for photos."
+        ),
     )
     pad_color_hex = option2.color_picker(
         "Letterbox Color",
         value="#000000",
         key="image_export_pad_color",
+        help=(
+            "**What it does:** Border fill color added around non-square images to preserve aspect ratio.\n\n"
+            "**When to change:** Use `#808080` (neutral gray) for YOLO/detection training, or `#FFFFFF` for white-background product catalogs."
+        ),
     )
     pad_color_bgr = _hex_to_bgr(pad_color_hex)
 
@@ -121,6 +145,11 @@ def render_tab_export(uploaded_file) -> None:
             max_value=100,
             value=95,
             key="image_export_quality",
+            help=(
+                "**What it does:** Lossy quality level (higher = sharper, larger file).\n\n"
+                "**When to lower (75–85):** Saving storage on large training datasets.\n\n"
+                "**When to keep high (90–100):** Fine text, edges, or archival outputs."
+            ),
         )
     else:
         png_compression = st.slider(
@@ -129,6 +158,10 @@ def render_tab_export(uploaded_file) -> None:
             max_value=9,
             value=4,
             key="image_export_png_compression",
+            help=(
+                "**What it does:** Lossless zlib compression level (`0` = fastest/largest, `9` = slowest/smallest).\n\n"
+                "**Note:** Quality is identical at every level — only export speed vs. file size changes."
+            ),
         )
 
     options = (target_width, target_height, output_format, interpolation, pad_color_bgr, quality, png_compression)

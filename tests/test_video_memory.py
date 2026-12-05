@@ -12,7 +12,8 @@ from streamlit.testing.v1 import AppTest
 from core.schema_inference import ExecutionStatus
 from modules.video import extract_keyframes, iter_video_frames, open_video_source, process_video_pipeline
 from modules.video import keyframe_extractor as extractor
-from ui.tabs_video import tab_video_export as export
+from modules.video.artifacts import publish_video_artifacts
+from ui.tabs import tab_video
 
 
 class ChunkedUpload(io.BytesIO):
@@ -223,18 +224,24 @@ def test_exact_budget_boundary_is_inclusive(clip):
     assert exact.status == below.status == ExecutionStatus.PARTIAL
 
 
-def test_download_is_deferred_and_contains_exactly_the_selected_outputs(monkeypatch, clip):
+def test_download_is_deferred_and_contains_exactly_the_selected_outputs(monkeypatch, tmp_path, clip):
+    monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
     result = process_video_pipeline(clip, max_keyframes=3, sample_every_n_frames=2)
+    video, archive_path = publish_video_artifacts(clip, result, clip.name)
     buttons = {}
 
     class Column:
         def download_button(self, label, *, data, **kwargs):
             buttons[kwargs["key"]] = data
 
-    monkeypatch.setattr(export, "render_tab_guidance_header", lambda **_: None)
-    monkeypatch.setattr(export.st, "columns", lambda n: [Column() for _ in range(n)])
-    export.render_tab_video_export(result, clip.name)
-    download = buttons["video_download_zip"]
+    monkeypatch.setattr(tab_video.st, "session_state", {
+        "video_output_path": video, "video_zip_path": archive_path,
+        "video_artifact_signatures": result.metadata["video_artifact_signatures"],
+    })
+    monkeypatch.setattr(tab_video.st, "video", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tab_video.st, "columns", lambda n: [Column() for _ in range(n)])
+    tab_video.render_video_download_panel()
+    download = buttons["dl_video_zip_in_tab"]
     assert callable(download)
     with zipfile.ZipFile(io.BytesIO(download())) as archive:
         names = [f"frames/frame_{i:04d}.png" for i in (0, 2, 4)]
@@ -245,10 +252,11 @@ def test_download_is_deferred_and_contains_exactly_the_selected_outputs(monkeypa
             np.testing.assert_array_equal(image, expected)
 
 
-def test_ui_warns_on_partial_sampling_and_drops_stale_result(monkeypatch, clip):
+def test_ui_warns_on_partial_sampling_and_drops_stale_result(monkeypatch, tmp_path, clip):
     from functools import partial
     from ui.tabs_video import main_layout
 
+    monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
     monkeypatch.setattr(main_layout, "process_video_pipeline", partial(process_video_pipeline, max_keyframes=1))
     app = AppTest.from_string(
         "import streamlit as st\nfrom ui.tabs_video.main_layout import render_video_app\n"

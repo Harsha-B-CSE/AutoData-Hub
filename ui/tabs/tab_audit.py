@@ -78,6 +78,11 @@ def render_audit_tab(df: pd.DataFrame, module_result=None) -> None:
             "🏥 Run Health Audit",
             key="btn_run_health_audit",
             width="stretch",
+            help=(
+                "**What it does:** Computes the composite Quality Score `Q` (missingness, duplicates, IQR outliers, and mixed-type errors) plus column profiles without modifying your data.\n\n"
+                "**When to use:** Always run first on `v0_raw` to establish a baseline, and re-run on `v2_imputed`/`v3_clean` to measure improvement.\n\n"
+                "**When NOT to use:** No downside — it is non-destructive and read-only."
+            ),
         )
 
     if run_audit:

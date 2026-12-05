@@ -84,7 +84,8 @@ def test_image_guides():
     _check_tabs(app, ("Focus & Sharpness", "Dual-Tier Restoration", "Color Balance & Grading", "Export Studio"))
 
 
-def test_video_result_guides(tmp_path):
+def test_video_result_guides(tmp_path, monkeypatch):
+    monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
     path = tmp_path / "clip.avi"
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 24.0, (32, 32))
     try:

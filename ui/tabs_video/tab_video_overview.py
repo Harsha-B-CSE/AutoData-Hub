@@ -6,6 +6,7 @@ import cv2
 import pandas as pd
 import streamlit as st
 
+from core.model_registry import ExecutionTier, ModelRegistry
 from ui.utils_ux import render_tab_guidance_header
 
 
@@ -27,6 +28,26 @@ def render_tab_video_overview(result) -> None:
         deliverable="Memory-bounded keyframe strip and timestamped scene cut ledger.",
     )
     metrics = result.module_result.metrics
+    video_tier = ModelRegistry.resolve_tier("real-esrgan")
+    if metrics.get("neural_applied"):
+        st.success(
+            f"⚡ Active Engine: **Tier-2 SOTA Neural Video Pipeline ({metrics.get('neural_model')} · "
+            f"{metrics.get('neural_runtime')})** — Enhanced {metrics.get('neural_frames_enhanced', 0)} keyframes."
+        )
+    elif metrics.get("processing_tier") == "tier2" and metrics.get("neural_fallback_reason"):
+        st.warning(
+            f"⚠️ Tier-2 Neural Video fell back to **Tier-1 Classical** ({metrics.get('neural_fallback_reason')})."
+        )
+    elif video_tier == ExecutionTier.SOTA_NEURAL:
+        st.info(
+            "ℹ️ Active Engine: **Tier-1 Classical Video Pipeline (HSV Cuts + EMA Color + Optical Flow)** — "
+            "SOTA Neural weights are available; switch **Video Processing Tier** above to **Tier-2** for neural keyframe restoration."
+        )
+    else:
+        st.info(
+            "ℹ️ Active Engine: **Tier-1 Classical Video Pipeline (HSV Cuts + EMA Color + Optical Flow)** — "
+            "Pre-fetch weights via `python utils/setup_models.py --vision` for SOTA Neural mode."
+        )
     artifacts = result.module_result.artifacts
     scene_info = artifacts["scene_detection"]
     keyframes = artifacts["keyframes"]

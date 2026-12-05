@@ -13,6 +13,7 @@ Renders the left-panel control surface:
 from __future__ import annotations
 
 import hashlib
+from html import escape
 from typing import Callable, Optional
 import streamlit as st
 import pandas as pd
@@ -175,10 +176,16 @@ def _clear_workspace_data() -> None:
         "voice_export_format",
         "video_source_fingerprint",
         "video_transform_result",
+        "video_export_error",
+        "video_output_path",
+        "video_zip_path",
+        "video_artifact_signatures",
         "video_stride",
         "video_scene_thresh",
         "video_ema_alpha",
         "video_color_preset",
+        "video_processing_tier",
+        "video_neural_model",
         "video_color_inspect_idx",
     ):
         st.session_state.pop(key, None)
@@ -266,6 +273,15 @@ def render_sidebar_ingestion(
         }[value],
         horizontal=False,
         key="modality_selector",
+        help=(
+            "**What it does:** Switches the entire workspace pipeline for your data type.\n\n"
+            "**Choose when:**\n"
+            "- **📊 Tabular:** Structured tables (CSV, Excel, Parquet, SQL) — Health Audit, PII Firewall, Imputation, Anomaly Ensemble, and `pipeline.py` Export.\n"
+            "- **🖼️ Image:** Photos or image ZIP archives — Focus/Sharpness triage, Dual-Tier OpenCV/ONNX Restoration, White Balance/CDL Color Grading, and Letterbox Export.\n"
+            "- **🎙️ Voice / Audio:** Speech recordings or live mic — DeepFilterNet3/STFT Denoising, MP-SENet 48 kHz Enhancement, Smart EQ/Dynamics Tuner, and Broadcast Export.\n"
+            "- **📹 Video Media:** Clips (MP4/MOV/AVI/MKV/WEBM) — Keyframe Extraction, HSV Scene Cuts, Optical Flow Blur Diagnostics, EMA Color Stabilization, Optional Neural Restoration, and 1080p MP4 Export.\n\n"
+            "**Caution:** Switching modalities clears the active uploaded session state to avoid cross-type contamination."
+        ),
     )
     if selected_modality != st.session_state.get("active_modality"):
         _clear_workspace_data()
@@ -453,13 +469,27 @@ def render_sidebar_ingestion(
             "SQLAlchemy Connection String",
             placeholder="postgresql+psycopg2://user:pass@host/db",
             key="db_conn_string",
+            help=(
+                "**What it does:** Connects to a relational database using SQLAlchemy URI syntax (`dialect+driver://user:pass@host:port/dbname`).\n\n"
+                "**When to use:** Importing live tables/views directly from Postgres, MySQL, SQLite, or MSSQL without exporting CSVs first.\n\n"
+                "**When NOT to use:** Avoid write/admin credentials — always use a read-only account, and do not paste production secrets into shared demos."
+            ),
         )
         table_name = st.text_input(
             "Table / Query",
             placeholder="my_table  or  SELECT * FROM ...",
             key="db_table",
+            help=(
+                "**What it does:** Specifies either an exact table name or a read-only `SELECT` query.\n\n"
+                "**When to use a SELECT query:** Filter rows (`LIMIT`, `WHERE`) or pick needed columns before loading massive tables into memory.\n\n"
+                "**When NOT to use:** Loading multi-million-row unindexed tables without a `LIMIT` — prefer sampling or Parquet upload instead."
+            ),
         )
-        if st.button("Connect & Load", key="btn_db_connect"):
+        if st.button(
+            "Connect & Load",
+            key="btn_db_connect",
+            help="Executes the read-only query/table fetch and sets the result as `v0_raw`, replacing prior versions.",
+        ):
             if conn_str and table_name:
                 with st.spinner("Connecting to database..."):
                     try:
@@ -495,7 +525,8 @@ def _render_version_panel() -> None:
     versions: dict = st.session_state.get("dataset_versions", {})
     active: Optional[str] = st.session_state.get("active_version")
 
-    if not versions:
+    version_keys = [key for key, frame in versions.items() if isinstance(frame, pd.DataFrame)] if isinstance(versions, dict) else []
+    if not version_keys:
         st.markdown(
             f'<p style="color:{COLORS["text_muted"]};font-size:0.8rem;">No dataset loaded yet.</p>',
             unsafe_allow_html=True,
@@ -504,15 +535,14 @@ def _render_version_panel() -> None:
 
     st.markdown(section_header("🗂 Dataset Versions"), unsafe_allow_html=True)
 
-    version_keys = list(versions.keys())
     pending_active = st.session_state.pop("_pending_active_version", None)
-    if pending_active in versions:
+    if pending_active in version_keys:
         active = pending_active
         st.session_state["active_version"] = active
         st.session_state["version_selector"] = active
-    elif st.session_state.get("version_selector") not in versions:
+    elif st.session_state.get("version_selector") not in version_keys:
         st.session_state["version_selector"] = (
-            active if active in versions else version_keys[-1]
+            active if active in version_keys else version_keys[-1]
         )
 
     selected = st.selectbox(
@@ -520,6 +550,11 @@ def _render_version_panel() -> None:
         options=version_keys,
         key="version_selector",
         label_visibility="collapsed",
+        help=(
+            "**What it does:** Switches which snapshot (`v0_raw`, `v1_privacy`, `v2_imputed`, `v3_clean`) is inspected and exported.\n\n"
+            "**When to use:** Comparing raw vs. cleaned metrics in Health Audit or exporting an intermediate stage.\n\n"
+            "**When NOT to use:** Don't export `v0_raw` to production if PII masking (`v1_privacy`) is required."
+        ),
     )
 
     if selected != active:
@@ -540,10 +575,19 @@ def _render_version_panel() -> None:
         st.metric("Memory", f"{mem_mb} MB")
 
     # Rollback button
-    if len(version_keys) > 1:
+    if len(version_keys) > 1 and "v0_raw" in version_keys:
         st.markdown("")
-        if st.button("⏪ Rollback to v0_raw", key="btn_rollback", width="stretch"):
-            raw_version = version_keys[0]
+        if st.button(
+            "⏪ Rollback to v0_raw",
+            key="btn_rollback",
+            width="stretch",
+            help=(
+                "**What it does:** Discards downstream transformed snapshots (`v1_privacy`, `v2_imputed`, `v3_clean`), action ledger, and cached exports, restoring `v0_raw`.\n\n"
+                "**When to use:** You chose an overly aggressive imputation/pruning setting and want to restart cleanly from raw ingestion.\n\n"
+                "**When NOT to use:** If you already exported or still need the current cleaned dataset version."
+            ),
+        ):
+            raw_version = "v0_raw"
             st.session_state["dataset_versions"] = {
                 raw_version: versions[raw_version].copy(deep=True)
             }
@@ -573,8 +617,8 @@ def _render_version_panel() -> None:
 
     # Version chain display
     chain_html = " → ".join(
-        f'<span style="color:{COLORS["accent"]};font-weight:600;">{v}</span>'
-        if v == selected else f'<span style="color:{COLORS["text_muted"]};">{v}</span>'
+        f'<span style="color:{COLORS["accent"]};font-weight:600;">{escape(str(v))}</span>'
+        if v == selected else f'<span style="color:{COLORS["text_muted"]};">{escape(str(v))}</span>'
         for v in version_keys
     )
     st.markdown(

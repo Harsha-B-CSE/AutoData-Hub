@@ -11,6 +11,15 @@ def _disabled_autocast() -> nullcontext:
     return nullcontext()
 
 
+_PROVIDER_PRIORITY = {"CUDAExecutionProvider": 0, "CPUExecutionProvider": 1}
+
+
+def _prioritize_providers(providers: list[str]) -> list[str]:
+    """Deduplicate providers and keep CUDA ahead of the CPU fallback."""
+    unique = list(dict.fromkeys(providers))
+    return sorted(unique, key=lambda name: _PROVIDER_PRIORITY.get(name, 99))
+
+
 def resolve_execution_device() -> Dict[str, Any]:
     """Resolve safe PyTorch and ONNX Runtime execution settings.
 
@@ -26,6 +35,7 @@ def resolve_execution_device() -> Dict[str, Any]:
     torch_cuda_available = False
 
     try:
+        # Import torch first so any CUDA/cuDNN DLLs it owns are already mapped.
         import torch  # type: ignore
 
         torch_module = torch
@@ -35,10 +45,24 @@ def resolve_execution_device() -> Dict[str, Any]:
 
     ort_error = None
     available_providers: list[str] = []
+    cuda_providers_loaded = False
+    preload_dlls_skipped = None
     try:
         import onnxruntime as ort  # type: ignore
 
         available_providers = list(ort.get_available_providers())
+        if "CUDAExecutionProvider" in available_providers and hasattr(ort, "preload_dlls"):
+            force = os.getenv("AUTODATA_ORT_PRELOAD_DLLS", "").strip().lower() in {
+                "1", "true", "yes", "on",
+            }
+            if torch_cuda_available and not force:
+                # torch already loaded its CUDA/cuDNN DLLs; a second preload can
+                # pick mismatched versions from site-packages.
+                preload_dlls_skipped = "torch_cuda_initialized"
+                cuda_providers_loaded = True
+            else:
+                ort.preload_dlls()
+                cuda_providers_loaded = True
     except Exception as exc:
         ort_error = f"{type(exc).__name__}: {exc}"
 
@@ -54,6 +78,10 @@ def resolve_execution_device() -> Dict[str, Any]:
             device_name = str(torch_module.cuda.get_device_name(0))
         except Exception:
             device_name = "CUDA GPU"
+        try:
+            torch_module.backends.cudnn.benchmark = True
+        except Exception:
+            pass
         try:
             vram_allocated_mb = float(
                 torch_module.cuda.memory_allocated(0) / (1024.0 * 1024.0)
@@ -77,6 +105,7 @@ def resolve_execution_device() -> Dict[str, Any]:
         providers.append("CUDAExecutionProvider")
     if cpu_provider_available:
         providers.append("CPUExecutionProvider")
+    providers = _prioritize_providers(providers)
     cuda_available = torch_cuda_available or onnx_cuda_available
     device = "cuda" if cuda_available else "cpu"
     if onnx_cuda_available and not torch_cuda_available:
@@ -95,6 +124,8 @@ def resolve_execution_device() -> Dict[str, Any]:
         "cuda_available": cuda_available,
         "torch_cuda_available": torch_cuda_available,
         "onnx_cuda_available": onnx_cuda_available,
+        "cuda_providers_loaded": cuda_providers_loaded,
+        "preload_dlls_skipped": preload_dlls_skipped,
         "autocast_enabled": torch_cuda_available,
         "autocast_dtype": "float16" if torch_cuda_available else None,
         "autocast_context": autocast_factory,

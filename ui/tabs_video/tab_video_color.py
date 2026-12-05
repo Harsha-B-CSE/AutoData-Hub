@@ -38,6 +38,10 @@ def render_tab_video_color(result) -> None:
             max_value=len(keyframes) - 1,
             value=0,
             key="video_color_inspect_idx",
+            help=(
+                "**What it does:** Scrubs through sampled keyframes to compare the raw input frame side-by-side against the stabilized/restored output.\n\n"
+                "**When to use:** Verify that scene cuts reset color gains cleanly without color bleed or over-saturation."
+            ),
         )
     else:
         frame_idx = 0

@@ -24,6 +24,11 @@ def render_voice_app(uploaded_file) -> None:
             ],
             horizontal=False,
             key="voice_input_source",
+            help=(
+                "**What it does:** Switches between offline batch speech enhancement (**File Upload**) and real-time browser microphone DSP (**Live WebRTC**).\n\n"
+                "**When to use File Upload:** Maximum quality — runs Tier-2 DeepFilterNet3 + MP-SENet 48 kHz + Smart Studio Tuner + Export.\n\n"
+                "**When to use Live Microphone:** Real-time <20 ms noise suppression testing directly from your browser mic."
+            ),
         )
     if input_source == "🎤 Live Microphone Stream (WebRTC)":
         from ui.tabs_voice.tab_live_webrtc import render_tab_live_webrtc

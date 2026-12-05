@@ -161,14 +161,22 @@ def render_privacy_tab(
             horizontal=True,
             key="cfg_privacy_mode",
             help=(
-                "**Redact**: Pattern-preserving replacement (XXX-XX-1234).\n\n"
-                "**Hash**: Salted SHA-256 (preserves join-ability within session).\n\n"
-                "**Anonymize**: Synthetic pseudonymous replacements."
+                "**What it does:** Controls how detected PII values (emails, phones, SSNs, cards, IPs, names) are sanitized into `v1_privacy`.\n\n"
+                "**When to use each:**\n"
+                "- **Redact (`XXX-XX-1234`):** Use for visual compliance audits or sharing reports where original uniqueness isn't needed.\n"
+                "- **Hash (Salted SHA-256):** Use for ML/analytics when you must join tables or group by the same user ID without exposing their identity.\n"
+                "- **Anonymize:** Use for synthetic realistic test datasets where downstream parsers expect real-looking emails/names.\n\n"
+                "**When NOT to use:** Don't use *Redact* if you need join keys or entity counts across rows (distinct values collapse)."
             ),
         )
     with col_run:
         st.markdown("<br>", unsafe_allow_html=True)
-        run_privacy = st.button("🔒 Run Privacy Scan", key="btn_run_privacy", width="stretch")
+        run_privacy = st.button(
+            "🔒 Run Privacy Scan",
+            key="btn_run_privacy",
+            width="stretch",
+            help="Scans `v0_raw` columns for PII via regex/Luhn/header heuristics and produces `v1_privacy`.",
+        )
 
     if run_privacy:
         src_df = st.session_state["dataset_versions"].get("v0_raw")

@@ -151,6 +151,16 @@ def provision_models(
     return results
 
 
+def download_all_vision_models(
+    model_directory: Path | None = None,
+    force: bool = False,
+) -> list[dict]:
+    """Download and checksum-verify all default vision restoration models."""
+    project_root = Path(__file__).resolve().parents[1]
+    target_dir = model_directory or (project_root / "models" / "image_restoration")
+    return provision_models(DEFAULT_MODEL_IDS, target_dir, force=force)
+
+
 def main() -> None:
     project_root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(

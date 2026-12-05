@@ -99,22 +99,54 @@ def test_cpu_thread_budget_reaches_both_runtimes(ort, model_path, monkeypatch, c
     ort.preload_dlls.assert_not_called()
 
 
-def test_preload_failure_preserves_torch_but_excludes_onnx_cuda(ort, model_path, monkeypatch):
+def test_torch_cuda_skips_ort_preload_and_keeps_gpu_first(ort, model_path, monkeypatch):
     torch = ModuleType("torch")
     torch.cuda = SimpleNamespace(
         is_available=lambda: True,
         get_device_properties=lambda _: SimpleNamespace(name="Test GPU", total_memory=4_000_000_000),
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
+
+    ctx = gpu.get_vision_execution_context()
+
+    # torch already mapped CUDA/cuDNN, so a second preload could load mismatched DLLs.
+    ort.preload_dlls.assert_not_called()
+    assert ctx["is_gpu"] and ctx["pytorch_device"] == "cuda"
+    assert ctx["providers"] == [CUDA, CPU] and ctx["execution_provider"] == CUDA
+    assert ctx["available_providers"] == [CPU, CUDA]
+    assert ctx["cuda_providers_loaded"] is True
+    assert ctx["preload_dlls_skipped"] == "torch_cuda_initialized"
+    assert "Test GPU" in ctx["status_badge"]
+
+
+def test_forced_env_can_preload_ort_dlls_even_with_torch_cuda(ort, model_path, monkeypatch):
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: True, get_device_name=lambda _: "Test GPU")
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setenv("AUTODATA_ORT_PRELOAD_DLLS", "1")
+
+    ctx = gpu.get_vision_execution_context()
+
+    ort.preload_dlls.assert_called_once_with()
+    assert ctx["preload_dlls_skipped"] is None
+    assert ctx["providers"] == [CUDA, CPU]
+
+
+def test_preload_failure_without_torch_cuda_excludes_onnx_cuda(ort, model_path, monkeypatch):
+    torch = ModuleType("torch")
+    torch.cuda = SimpleNamespace(is_available=lambda: False)
+    torch.set_num_threads = Mock()
+    monkeypatch.setitem(sys.modules, "torch", torch)
     ort.preload_dlls.side_effect = OSError("missing CUDA DLL")
 
     ctx = gpu.get_vision_execution_context()
-    assert ctx["is_gpu"] and ctx["pytorch_device"] == "cuda"
-    assert ctx["available_providers"] == [CPU, CUDA] and ctx["providers"] == [CPU]
+
+    assert not ctx["is_gpu"] and ctx["pytorch_device"] == "cpu"
+    assert ctx["available_providers"] == [CPU, CUDA]
+    assert ctx["providers"] == [CPU]
     assert not ctx["cuda_providers_loaded"] and not ctx["onnx_cuda_available"]
     assert "missing CUDA DLL" in ctx["onnxruntime_error"]
-    assert "PyTorch CUDA only" in ctx["status_badge"]
-    assert "Test GPU" in ctx["status_badge"] and "4,000 MB" in ctx["status_badge"]
+    assert "CPU Host Mode" in ctx["status_badge"]
     status = restoration.get_neural_model_status(MODEL, execution_context=ctx)
     assert status["device"] == "cpu" and status["device_name"] == "CPU Host"
     assert status["ready"] and status["execution_provider"] == CPU
@@ -176,7 +208,7 @@ def test_restoration_honors_partial_execution_context(ort, model_path, identity_
     ort.get_available_providers.assert_called_once_with()
 
 
-def test_session_cache_tracks_graph_sidecar_and_provider_order(ort, model_path):
+def test_session_cache_normalizes_to_gpu_first_and_tracks_files(ort, model_path):
     ort.InferenceSession = Mock(side_effect=lambda *args, **kwargs: object())
     weights = model_path.with_name("model.data")
     weights.write_bytes(b"v1")
@@ -186,13 +218,22 @@ def test_session_cache_tracks_graph_sidecar_and_provider_order(ort, model_path):
 
     first = get([CUDA, CPU])
     assert get([CUDA, CPU]) is first
-    assert get([CPU, CUDA]) is not first
+    # GPU-first normalization means both orders are the same cache entry.
+    assert get([CPU, CUDA]) is first
+    assert ort.InferenceSession.call_args.kwargs["providers"] == [CUDA, CPU]
     weights.write_bytes(b"new weights")
     updated = get([CUDA, CPU])
     assert updated is not first
     model_path.write_bytes(b"new graph version")
     assert get([CUDA, CPU]) is not updated
-    assert ort.InferenceSession.call_count == 4
+    assert ort.InferenceSession.call_count == 3
+
+
+def test_provider_priority_always_puts_cuda_first():
+    assert gpu._prioritize_providers([CPU, CUDA, CPU]) == (CUDA, CPU)
+    assert gpu._prioritize_providers([CUDA, "TensorrtExecutionProvider"]) == (
+        CUDA, "TensorrtExecutionProvider",
+    )
 
 
 def test_restoration_forwards_registry_sidecar_to_session_cache(ort, model_path, identity_session, monkeypatch):

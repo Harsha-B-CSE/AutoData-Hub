@@ -7,12 +7,13 @@ from html import escape
 import cv2
 import streamlit as st
 
+from core.model_registry import ExecutionTier, ModelRegistry
 from modules.image.clahe_contrast import apply_clahe_contrast
 from modules.image.denoiser import (
     apply_bilateral_denoise,
     apply_gaussian_denoise,
 )
-from modules.image.gpu_manager import get_vision_execution_context
+from modules.image.gpu_manager import get_vision_execution_context, release_vision_memory
 from modules.image.neural_restoration import (
     MODEL_REGISTRY,
     get_neural_model_status,
@@ -67,10 +68,25 @@ def render_tab_restoration(uploaded_file) -> None:
         return
     original = buffer.raw_bgr
 
+    vision_tier = ModelRegistry.resolve_tier("nafnet")
+    if vision_tier == ExecutionTier.SOTA_NEURAL:
+        st.success("⚡ Active Engine: **SOTA Neural Pipeline (NAFNet / Restormer ONNX)**")
+    else:
+        st.info(
+            "ℹ️ Active Engine: **Tier-1 Classical Fallback (OpenCV LAB CLAHE + Bilateral)** — "
+            "Pre-fetch weights via `python utils/setup_models.py --vision` for SOTA Neural mode."
+        )
+
     tier = st.radio(
         "Processing Tier",
         options=[TIER_CLASSICAL, TIER_NEURAL],
         key="image_processing_tier",
+        help=(
+            "**What it does:** Selects between fast OpenCV classical filters (**Tier-1**) and ONNX deep-learning restoration/upscaling (**Tier-2**).\n\n"
+            "**When to use Tier-1:** Quick contrast balancing (CLAHE), mild noise smoothing, dark exposure recovery, or ultra-fast batch runs.\n\n"
+            "**When to use Tier-2:** Motion blur, severe compression artifacts, or 4× super-resolution upscaling.\n\n"
+            "**When NOT to use Tier-2:** Latency-critical CPU runs on huge 4K+ images if mild CLAHE is enough."
+        ),
     )
     vision_context = get_vision_execution_context() if tier == TIER_NEURAL else {}
     settings = {"tier": tier}
@@ -86,6 +102,11 @@ def render_tab_restoration(uploaded_file) -> None:
             "Enable LAB-space CLAHE",
             value=True,
             key="restoration_enable_clahe",
+            help=(
+                "**What it does:** Enhances local contrast on the luminance (`L*`) channel without distorting hue/saturation.\n\n"
+                "**When to use:** Underexposed, hazy, foggy, or low-dynamic-range photos.\n\n"
+                "**When NOT to use:** Already well-lit studio images or flat gradients (can amplify background noise)."
+            ),
         )
         control1, control2 = st.columns(2)
         clip_limit = control1.slider(
@@ -96,6 +117,11 @@ def render_tab_restoration(uploaded_file) -> None:
             step=0.1,
             disabled=not apply_clahe,
             key="restoration_clahe_clip",
+            help=(
+                "**What it does:** Caps histogram amplification per tile before redistributing contrast.\n\n"
+                "**When to raise (3.0–6.0):** Very dark shadows, muddy X-rays/CCTV frames.\n\n"
+                "**When to lower (1.2–2.0):** Portraits or noisy ISO photos — high clip limits blow out grain and halos."
+            ),
         )
         tile_grid_size = control2.slider(
             "CLAHE Tile Grid Size",
@@ -105,12 +131,23 @@ def render_tab_restoration(uploaded_file) -> None:
             step=1,
             disabled=not apply_clahe,
             key="restoration_clahe_grid",
+            help=(
+                "**What it does:** Divides the image into an `N × N` grid for localized contrast stretching.\n\n"
+                "**When to raise (10–16):** Scenes with tiny localized dark/bright spots.\n\n"
+                "**When to lower (2–6):** Smooth skies/gradients where small tiles could create boxy seams."
+            ),
         )
         denoise_method = st.radio(
             "Denoising",
             options=["None", "Bilateral Filter", "Gaussian Blur"],
             horizontal=True,
             key="restoration_denoise_method",
+            help=(
+                "**What it does:** Smooths grain/speckle noise.\n\n"
+                "- **None:** Keep raw texture untouched.\n"
+                "- **Bilateral Filter:** Edge-preserving — smooths flat areas while keeping sharp boundaries.\n"
+                "- **Gaussian Blur:** Uniform smoothing — fastest, but softens edges; avoid for crisp text/sharp details."
+            ),
         )
         settings.update({
             "apply_clahe": apply_clahe,
@@ -127,6 +164,11 @@ def render_tab_restoration(uploaded_file) -> None:
                 9,
                 2,
                 key="restoration_bilateral_diameter",
+                help=(
+                    "**What it does:** Pixel neighborhood window size for filtering.\n\n"
+                    "**When to raise (11–15):** Heavy coarse noise.\n\n"
+                    "**When to lower (3–7):** Fine noise or faster processing (runtime scales quadratically)."
+                ),
             )
             settings["sigma_color"] = parameter2.slider(
                 "Sigma Color",
@@ -135,6 +177,11 @@ def render_tab_restoration(uploaded_file) -> None:
                 75.0,
                 5.0,
                 key="restoration_sigma_color",
+                help=(
+                    "**What it does:** Color difference tolerance within the filter window.\n\n"
+                    "**When to raise (80–150):** Strong blotchy color noise.\n\n"
+                    "**When to lower (15–45):** Subtle grain; high values smear fine textures into a painterly look."
+                ),
             )
             settings["sigma_space"] = parameter3.slider(
                 "Sigma Space",
@@ -143,6 +190,11 @@ def render_tab_restoration(uploaded_file) -> None:
                 75.0,
                 5.0,
                 key="restoration_sigma_space",
+                help=(
+                    "**What it does:** Spatial reach of neighboring pixels.\n\n"
+                    "**When to raise:** Broad low-frequency noise.\n\n"
+                    "**When to lower:** Keep tiny edge details crisp."
+                ),
             )
         elif denoise_method == "Gaussian Blur":
             parameter1, parameter2 = st.columns(2)
@@ -153,6 +205,10 @@ def render_tab_restoration(uploaded_file) -> None:
                 5,
                 2,
                 key="restoration_gaussian_kernel",
+                help=(
+                    "**What it does:** Blur kernel width/height in pixels.\n\n"
+                    "**When to use:** Only for strong high-frequency salt/pepper pre-smoothing; avoid if sharp text/edges must survive."
+                ),
             )
             settings["gaussian_sigma"] = parameter2.slider(
                 "Gaussian Sigma",
@@ -161,6 +217,11 @@ def render_tab_restoration(uploaded_file) -> None:
                 1.0,
                 0.1,
                 key="restoration_gaussian_sigma",
+                help=(
+                    "**What it does:** Standard deviation of the Gaussian falloff (`0` = auto from kernel size).\n\n"
+                    "**When to raise:** Stronger blur.\n\n"
+                    "**When to lower (0.4–1.0):** Mild noise reduction without losing structure."
+                ),
             )
     else:
         st.caption(
@@ -174,6 +235,16 @@ def render_tab_restoration(uploaded_file) -> None:
                 f"{name} — {MODEL_REGISTRY[name]['recommendation_label']}"
             ),
             key="restoration_neural_model",
+            help=(
+                "**What it does:** Selects the deep-learning architecture for restoration/upscaling:\n\n"
+                "- **NAFNet (1×):** Fast sensor-noise & mild blur cleanup.\n"
+                "- **Restormer (1×):** Heavy motion blur / camera-shake transformer (slower on CPU).\n"
+                "- **Real-ESRGAN (4×):** General-purpose 4× super-resolution & artifact cleanup.\n"
+                "- **SwinIR (4×):** High-detail architectural/textured restoration.\n"
+                "- **RealPLKSR (4×, MIT):** Natural portraits & skin textures.\n"
+                "- **DAT Nomos8k (4×):** Heavily compressed JPEG/web screenshots.\n"
+                "- **UltraSharp V2 (4×):** Crisp digital art/game assets (non-commercial)."
+            ),
         )
         model_status = get_neural_model_status(model_name, execution_context=vision_context)
         st.caption(
@@ -213,6 +284,11 @@ def render_tab_restoration(uploaded_file) -> None:
                 "restoration_scale_factor_"
                 f"{list(MODEL_REGISTRY).index(model_name)}"
             ),
+            help=(
+                "**What it does:** Final resolution multiplier after inference.\n\n"
+                "**When to match Native Scale (1× or 4×):** Preserves sharpest neural detail without extra resizing.\n\n"
+                "**When to use 1×/2× on a 4× model:** When you want neural artifact cleanup without creating huge 4× files."
+            ),
         )
         if scale_factor != native_scale:
             parameter1.warning(
@@ -226,7 +302,10 @@ def render_tab_restoration(uploaded_file) -> None:
             value=1.0,
             step=0.05,
             key="restoration_blend_alpha",
-            help="0 keeps the resized original; 1 uses the restored output.",
+            help=(
+                "**What it does:** Wet/dry mix between resized original (`0.0`) and neural output (`1.0`).\n\n"
+                "**When to lower (0.5–0.8):** If a 4× GAN model looks overly synthetic on skin/faces — blending back 20–40% raw texture keeps it natural."
+            ),
         )
         device = parameter3.selectbox(
             "Device",
@@ -234,6 +313,10 @@ def render_tab_restoration(uploaded_file) -> None:
                 ["cuda", "cpu"] if model_status["cuda_available"] else ["cpu"]
             ),
             key="restoration_device",
+            help=(
+                "**What it does:** Selects `cuda` (GPU) or `cpu` execution for ONNX Runtime.\n\n"
+                "**When to use `cpu`:** If GPU VRAM is low on ultra-high-resolution images or `CUDAExecutionProvider` is unavailable."
+            ),
         )
         tier_status_badge = _format_hardware_status_badge(
             vision_context,
@@ -274,71 +357,89 @@ def render_tab_restoration(uploaded_file) -> None:
     )
 
     if apply_clicked:
-        with st.spinner("Running selected image restoration pipeline..."):
-            if tier == TIER_CLASSICAL:
-                processed = original.copy()
-                if settings["denoise_method"] == "Bilateral Filter":
-                    processed = apply_bilateral_denoise(
-                        processed,
-                        d=settings["diameter"],
-                        sigma_color=settings["sigma_color"],
-                        sigma_space=settings["sigma_space"],
-                    )
-                elif settings["denoise_method"] == "Gaussian Blur":
-                    processed = apply_gaussian_denoise(
-                        processed,
-                        kernel_size=settings["gaussian_kernel"],
-                        sigma=settings["gaussian_sigma"],
-                    )
-                if settings["apply_clahe"]:
-                    processed = apply_clahe_contrast(
-                        processed,
-                        clip_limit=settings["clip_limit"],
-                        tile_grid_size=(
-                            settings["tile_grid_size"],
-                            settings["tile_grid_size"],
-                        ),
-                    )
-                result_metadata = {
-                    "status": "success",
-                    "runtime": "opencv",
-                    "message": "Applied Tier-1 classical restoration.",
-                }
-            else:
-                result_metadata = run_neural_restoration(
-                    original,
-                    model_name=settings["model_name"],
-                    scale_factor=settings["scale_factor"],
-                    device=settings["device"],
-                    execution_context=vision_context,
-                )
-                processed = result_metadata["image_bgr"]
-                if settings["blend_alpha"] < 1.0:
-                    original_for_blend = cv2.resize(
+        try:
+            with st.spinner("Running selected image restoration pipeline..."):
+                if tier == TIER_CLASSICAL:
+                    if settings["denoise_method"] == "Bilateral Filter":
+                        processed = apply_bilateral_denoise(
+                            original,
+                            d=settings["diameter"],
+                            sigma_color=settings["sigma_color"],
+                            sigma_space=settings["sigma_space"],
+                        )
+                    elif settings["denoise_method"] == "Gaussian Blur":
+                        processed = apply_gaussian_denoise(
+                            original,
+                            kernel_size=settings["gaussian_kernel"],
+                            sigma=settings["gaussian_sigma"],
+                        )
+                    else:
+                        processed = original.copy()
+                    if settings["apply_clahe"]:
+                        processed = apply_clahe_contrast(
+                            processed,
+                            clip_limit=settings["clip_limit"],
+                            tile_grid_size=(
+                                settings["tile_grid_size"],
+                                settings["tile_grid_size"],
+                            ),
+                        )
+                    result_metadata = {
+                        "status": "success",
+                        "runtime": "opencv",
+                        "message": "Applied Tier-1 classical restoration.",
+                    }
+                else:
+                    result_metadata = run_neural_restoration(
                         original,
-                        (processed.shape[1], processed.shape[0]),
-                        interpolation=cv2.INTER_LANCZOS4,
+                        model_name=settings["model_name"],
+                        scale_factor=settings["scale_factor"],
+                        device=settings["device"],
+                        execution_context=vision_context,
                     )
-                    if original_for_blend.ndim == 2 and processed.ndim == 3:
-                        original_for_blend = cv2.cvtColor(original_for_blend, cv2.COLOR_GRAY2BGR)
-                    if (
-                        original_for_blend.ndim == 3
-                        and processed.ndim == 3
-                        and original_for_blend.shape[2] != processed.shape[2]
-                    ):
-                        original_for_blend = original_for_blend[:, :, :3]
-                        processed = processed[:, :, :3]
-                    processed = cv2.addWeighted(
-                        processed,
-                        settings["blend_alpha"],
-                        original_for_blend,
-                        1.0 - settings["blend_alpha"],
-                        0.0,
-                    )
+                    processed = result_metadata["image_bgr"]
+                    if settings["blend_alpha"] < 1.0:
+                        original_for_blend = cv2.resize(
+                            original,
+                            (processed.shape[1], processed.shape[0]),
+                            interpolation=cv2.INTER_LANCZOS4,
+                        )
+                        if original_for_blend.ndim == 2 and processed.ndim == 3:
+                            original_for_blend = cv2.cvtColor(original_for_blend, cv2.COLOR_GRAY2BGR)
+                        if (
+                            original_for_blend.ndim == 3
+                            and processed.ndim == 3
+                            and original_for_blend.shape[2] != processed.shape[2]
+                        ):
+                            original_for_blend = original_for_blend[:, :, :3]
+                            processed = processed[:, :, :3]
+                        processed = cv2.addWeighted(
+                            processed,
+                            settings["blend_alpha"],
+                            original_for_blend,
+                            1.0 - settings["blend_alpha"],
+                            0.0,
+                        )
 
-            metadata = {k: v for k, v in result_metadata.items() if k != "image_bgr"}
-            buffer = buffer.with_restoration(processed, metadata)
-            bind_image_buffer(st.session_state, buffer)
+                metadata = {k: v for k, v in result_metadata.items() if k != "image_bgr"}
+                metadata["restoration_recipe"] = {
+                    "tier": tier,
+                    "model_name": settings.get("model_name"),
+                    "scale_factor": settings.get("scale_factor"),
+                    "device": settings.get("device"),
+                    "blend_alpha": settings.get("blend_alpha"),
+                }
+                buffer = buffer.with_restoration(processed, metadata)
+                bind_image_buffer(st.session_state, buffer)
+                st.session_state.pop("image_restoration_notice", None)
+        except MemoryError as exc:
+            # Release cached sessions and unused CUDA pools before the next attempt.
+            release_vision_memory(vision_context)
+            st.error(
+                "Not enough memory to finish this restoration. The app released cached "
+                "GPU/model memory; lower the scale factor or use a smaller image, then "
+                f"try again. Details: {exc}"
+            )
 
     if reset_clicked:
         bind_image_buffer(st.session_state, buffer.reset_to_raw())

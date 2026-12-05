@@ -48,6 +48,11 @@ def render_tab_voice_export(
                 ".OGG",
             ],
             key="voice_export_format",
+            help=(
+                "**What it does:** Selects final audio codec and bit depth.\n\n"
+                "- **.WAV 16/24-bit / .FLAC:** Lossless — best for ASR datasets, editing, and mastering.\n"
+                "- **.MP3 (320 kbps) / .OGG:** Small compressed files with `-3.0 dBFS` inter-sample peak headroom — best for web/podcast distribution; avoid lossy codecs for further DSP."
+            ),
         )
     with rate_column:
         target_sample_rate = st.selectbox(
@@ -56,6 +61,12 @@ def render_tab_voice_export(
             format_func=lambda value: f"{value / 1000:g} kHz",
             index=2 if int(sample_rate) == 48_000 else 0,
             key="voice_export_sample_rate",
+            help=(
+                "**What it does:** Resamples output audio before encoding.\n\n"
+                "- **16 kHz:** Standard for Whisper/speech recognition datasets (smallest files).\n"
+                "- **44.1 kHz:** Music/CD standard.\n"
+                "- **48 kHz:** Video/podcast/broadcast standard preserving Tier-2 bandwidth extension."
+            ),
         )
     export_audio = resample_audio(audio_signal, int(sample_rate), int(target_sample_rate))
     lossy_export = output_format.startswith(".MP3") or output_format == ".OGG"

@@ -15,14 +15,21 @@ def apply_color_jitter(
     # Contrast & Brightness: output = alpha * input + beta
     alpha = 1.0 + random.uniform(-contrast, contrast)
     beta = random.uniform(-brightness, brightness) * 255.0
-    jittered = np.clip(alpha * img.astype(np.float32) + beta, 0, 255).astype(np.uint8)
+    work = img.astype(np.float32)
+    work *= alpha
+    work += beta
+    np.clip(work, 0, 255, out=work)
+    jittered = work.astype(np.uint8)
 
     # Saturation (if 3-channel BGR)
     if len(jittered.shape) == 3 and jittered.shape[2] == 3 and saturation > 0:
-        hsv = cv2.cvtColor(jittered, cv2.COLOR_BGR2HSV).astype(np.float32)
+        hsv = cv2.cvtColor(jittered, cv2.COLOR_BGR2HSV)
         sat_mult = 1.0 + random.uniform(-saturation, saturation)
-        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * sat_mult, 0, 255)
-        jittered = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+        saturation_plane = hsv[:, :, 1].astype(np.float32)
+        saturation_plane *= sat_mult
+        np.clip(saturation_plane, 0, 255, out=saturation_plane)
+        hsv[:, :, 1] = saturation_plane.astype(np.uint8)
+        jittered = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
     return jittered
 
@@ -34,9 +41,18 @@ def add_gaussian_noise(
     """
     Injects additive Gaussian noise: I_noisy = clip(I + N(mean, sigma^2), 0, 255).
     """
-    noise = np.random.normal(mean, sigma, img.shape).astype(np.float32)
-    noisy_img = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-    return noisy_img
+    work = img.astype(np.float32)
+    height, width = img.shape[:2]
+    channels = img.shape[2] if img.ndim == 3 else 1
+    # Draw noise in bounded row strips instead of one full float64 image.
+    strip = max(1, min(height, (1 << 20) // max(1, width * channels)))
+    for start in range(0, height, strip):
+        stop = min(start + strip, height)
+        work[start:stop] += np.random.normal(
+            mean, sigma, (stop - start, *img.shape[1:])
+        )
+    np.clip(work, 0, 255, out=work)
+    return work.astype(np.uint8)
 
 def augment_image(
     img: np.ndarray,

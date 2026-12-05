@@ -10,30 +10,32 @@ from html import escape
 import hashlib
 import io
 import json
-import os
-from pathlib import Path
-from typing import Optional, Tuple, Union
+from pathlib import Path, PureWindowsPath
+import re
+import secrets
+import tempfile
 
 import pandas as pd
 import streamlit as st
 
 from core.dataset_manager import DatasetManager
-from ui.theme import COLORS, badge, section_header
+from core.schema_inference import ModuleResult, TransformationAction
+from modules.script_gen import code_builder
+from ui.theme import badge, section_header
 from ui.utils_ux import render_tab_guidance_header
 
 
-_PDF_REPORT_STYLE_VERSION = 2
+_PDF_REPORT_STYLE_VERSION = 3
 
 
 # ==========================================
 # Action Queue & Audit Log Components
 # ==========================================
 
-def _render_action_queue() -> None:
+def _render_action_queue(action_ledger: list) -> None:
     """Renders the action ledger as a timeline."""
     st.markdown(section_header("📜 Action Queue (Ledger)"), unsafe_allow_html=True)
 
-    action_ledger = st.session_state.get("action_ledger", [])
     if not action_ledger:
         st.info(
             "No actions logged yet. Run the pipeline "
@@ -54,7 +56,7 @@ def _render_action_queue() -> None:
             st.markdown(badge(f"Step {action.step_id}", badge_class), unsafe_allow_html=True)
 
         with col2:
-            st.markdown(f"**{action.module.upper()}**", unsafe_allow_html=True)
+            st.markdown(f"**{action.module.upper()}**")
             st.caption(action.action_type.replace("_", " ").title())
 
         with col3:
@@ -71,11 +73,10 @@ def _render_action_queue() -> None:
         st.caption(f"... and {len(sorted_actions) - 50} newer actions (truncated for UI).")
 
 
-def _render_audit_log() -> None:
+def _render_audit_log(audit_logs: list) -> None:
     """Renders combined audit log from all modules."""
     st.markdown(section_header("📋 Combined Audit Log"), unsafe_allow_html=True)
 
-    audit_logs = st.session_state.get("audit_logs", [])
     if not audit_logs:
         st.info("No audit entries yet. Run pipeline modules to generate logs.")
         return
@@ -110,82 +111,57 @@ def _render_audit_log() -> None:
 # Export & Download Components
 # ==========================================
 
-def _get_latest_transformed_df() -> Tuple[str, Optional[pd.DataFrame]]:
-    """Resolve the highest available transformed dataset version."""
+def _resolve_active_dataframe(df_param: pd.DataFrame | None) -> tuple[str, pd.DataFrame | None]:
+    """Return the selected exportable frame, the newest usable version, or the caller's frame."""
     versions = st.session_state.get("dataset_versions", {})
-    for version_key in ("v3_anomaly", "v2_imputed", "v1_privacy", "v0_raw"):
-        candidate = versions.get(version_key)
-        if candidate is not None:
-            return version_key, candidate
-    return "v0_raw", None
+    if isinstance(versions, dict):
+        active = st.session_state.get("active_version")
+        frame = versions.get(active)
+        if isinstance(frame, pd.DataFrame) and not frame.empty:
+            return str(active), frame
+        for key, frame in reversed(versions.items()):
+            if isinstance(frame, pd.DataFrame) and not frame.empty:
+                return str(key), frame
+    if isinstance(df_param, pd.DataFrame) and not df_param.empty:
+        return "provided", df_param
+    return "", None
 
 
-def _render_download_buttons(
-    df: Optional[pd.DataFrame] = None,
-    version_key: Optional[str] = None,
-) -> None:
-    """Renders CSV, Excel, and Parquet download buttons with OS security policy fallbacks."""
+def _render_download_buttons(df: pd.DataFrame, version_key: str) -> None:
+    """One failed encoder must not hide the other formats or the rest of Tab 5."""
     st.markdown(section_header("⬇️ Export Clean Dataset"), unsafe_allow_html=True)
+    safe_key = re.sub(r"[^\w.-]+", "_", version_key).strip("._-")[:80] or "dataset"
 
-    if df is None or version_key is None:
-        version_key, df = _get_latest_transformed_df()
+    def excel_bytes():
+        buffer = io.BytesIO()
+        df.to_excel(buffer, engine="openpyxl", index=False, sheet_name="Cleaned_Data")
+        return buffer.getvalue()
 
-    if df is None or len(df.columns) == 0:
-        st.warning("No dataset to export.")
-        return
-
-    file_prefix = f"cleaned_dataset_{version_key}"
-
-    col1, col2, col3 = st.columns([1, 1, 1])
-
-    # 1. CSV Download
-    with col1:
-        csv_bytes = df.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label="📄 Download CSV",
-            data=csv_bytes,
-            file_name=f"{file_prefix}.csv",
-            mime="text/csv",
-            width="stretch",
-            key="download_csv",
-        )
-
-    # 2. Excel Download (openpyxl)
-    with col2:
+    def parquet_bytes():
         try:
-            excel_buffer = io.BytesIO()
-            with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-                df.to_excel(writer, index=False, sheet_name="Cleaned_Data")
-            st.download_button(
-                label="📊 Download Excel",
-                data=excel_buffer.getvalue(),
-                file_name=f"{file_prefix}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                width="stretch",
-                key="download_excel",
-            )
-        except Exception as exc:
-            st.warning(f"Excel export unavailable: {exc}")
-
-    # 3. Parquet Download (with PyArrow / Fastparquet Exception Guard)
-    with col3:
-        parquet_bytes = None
-        try:
-            parquet_bytes = df.to_parquet(index=False, engine="pyarrow")
-        except Exception:
+            return df.to_parquet(index=False, engine="pyarrow")
+        except Exception as arrow_error:
             try:
-                parquet_bytes = df.to_parquet(index=False, engine="fastparquet")
-            except Exception as exc:
-                st.warning(f"Parquet export unavailable: {exc}")
+                return df.to_parquet(index=False, engine="fastparquet")
+            except ImportError:
+                raise arrow_error
 
-        if parquet_bytes is not None:
+    formats = (
+        ("📄 Download CSV", "csv", "text/csv", "download_csv", lambda: df.to_csv(index=False).encode("utf-8")),
+        ("📊 Download Excel", "xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "download_excel", excel_bytes),
+        ("📦 Download Parquet", "parquet", "application/octet-stream", "download_parquet", parquet_bytes),
+    )
+    for column, (label, ext, mime, key, encode) in zip(st.columns(3), formats):
+        with column:
+            try:
+                payload = encode()
+            except Exception as exc:
+                payload = None
+                st.warning(f"{ext.upper()} export unavailable: {exc}")
             st.download_button(
-                label="📦 Download Parquet",
-                data=parquet_bytes,
-                file_name=f"{file_prefix}.parquet",
-                mime="application/octet-stream",
-                width="stretch",
-                key="download_parquet",
+                label=label, data=payload if payload is not None else b"", disabled=payload is None,
+                file_name=f"cleaned_dataset_{safe_key}.{ext}", mime=mime, key=key,
+                width="stretch", on_click="ignore",
             )
 
 
@@ -193,187 +169,259 @@ def _render_download_buttons(
 # Report & Pipeline Script Generators
 # ==========================================
 
-def _render_pdf_report_generator() -> None:
-    """Renders PDF report generation trigger with browser download button."""
-    st.markdown(section_header("📊 Generate Audit Report PDF"), unsafe_allow_html=True)
+def _frame_fingerprint(df: pd.DataFrame) -> str | None:
+    """Bind a download to the frame's schema and values without retaining its rows."""
+    schema = (df.shape, list(map(repr, df.columns)), list(map(str, df.dtypes)), df.index.names)
+    digest = hashlib.sha256(repr(schema).encode("utf-8", errors="backslashreplace"))
 
-    if (
-        "pdf_bytes_cache" in st.session_state
-        and st.session_state.get("pdf_style_version") != _PDF_REPORT_STYLE_VERSION
-    ):
-        st.session_state.pop("pdf_bytes_cache", None)
-        st.session_state.pop("pdf_filename_cache", None)
-
-    module_results = st.session_state.get("module_results", {})
-    action_ledger = st.session_state.get("action_ledger", [])
-    audit_logs = st.session_state.get("audit_logs", [])
+    def object_key(value):
+        if pd.api.types.is_scalar(value):
+            return f"{type(value).__qualname__}:{value!r}"
+        text = json.dumps(value, sort_keys=True, allow_nan=False)
+        if json.loads(text) != (list(value) if isinstance(value, tuple) else value):
+            raise ValueError("Cell has no lossless JSON representation")
+        return f"{type(value).__qualname__}:{text}"
 
     try:
-        import reportlab
+        for _, values in ((None, df.index), *df.items()):
+            if values.dtype == object:
+                # Pandas alone can hash the integer 1 and the string "1" identically.
+                kind = pd.api.types.infer_dtype(values, skipna=False)
+                digest.update(kind.encode())
+                if kind != "string":
+                    values = values.map(object_key)
+            digest.update(pd.util.hash_pandas_object(values, index=False).to_numpy())
+    except (TypeError, ValueError, OverflowError, RecursionError, NotImplementedError):
+        return None
+    return digest.hexdigest()
+
+
+def _render_pdf_report_generator(
+    df: pd.DataFrame | None,
+    version_key: str,
+    module_results: dict[str, ModuleResult],
+    action_ledger: list[TransformationAction],
+    audit_logs: list[str],
+) -> None:
+    """Generate a full or partial audit report for the resolved export dataset."""
+    st.markdown(section_header("📊 Generate Audit Report PDF"), unsafe_allow_html=True)
+
+    try:
+        from reportlab import platypus  # noqa: F401 - check the PDF renderer itself
         has_reportlab = True
     except ImportError:
         has_reportlab = False
 
-    if not has_reportlab:
-        st.error("ReportLab is required for PDF generation. Run: pip install reportlab")
-
-    if not has_reportlab or not module_results:
-        st.info("Run at least one pipeline module to enable PDF report generation.")
-        return
-
-    version_chain = [
-        k for k in ["v0_raw", "v1_privacy", "v2_imputed", "v3_anomaly"]
-        if k in st.session_state.get("dataset_versions", {})
+    results = [result for result in module_results.values() if isinstance(result, ModuleResult)]
+    recorded = {result.module_name for result in results}
+    missing = [
+        stage for stage in ("health_audit", "privacy", "imputation", "anomaly")
+        if stage not in recorded
     ]
-    dataset_name = st.session_state.get("current_filename", "AutoData-Hub Dataset")
+    partial = bool(missing) or not has_reportlab
+    if missing:
+        st.info(f"No results recorded for: {', '.join(missing)}. A partial report is available now.")
+    if not has_reportlab:
+        st.info(
+            "ReportLab is unavailable. The partial report is metadata-only JSON, not a PDF. "
+            "To restore PDF downloads, run `python -m pip install reportlab` in the app's "
+            "environment and restart Streamlit."
+        )
+
+    dataset_name = st.session_state.get("current_filename")
+    shape = df.shape if df is not None else None
+    versions = st.session_state.get("dataset_versions", {})
+    version_chain = [
+        str(name) for name, frame in versions.items()
+        if isinstance(frame, pd.DataFrame) and not frame.empty
+    ] if isinstance(versions, dict) else []
+    metadata = {
+        "report_type": "partial" if partial else "full",
+        "format": "PDF" if has_reportlab else "metadata-only JSON",
+        "dataset": dataset_name,
+        "version": version_key,
+        "shape": {"rows": shape[0], "columns": shape[1]} if shape is not None else None,
+        "version_chain": version_chain,
+        "stages": [
+            {"module": r.module_name, "version": r.dataset_version, "status": r.status.value}
+            for r in results
+        ],
+        "missing_stages": missing,
+        "action_count": len(action_ledger),
+        "audit_log_count": len(audit_logs),
+    }
 
     col1, col2 = st.columns([1, 2])
     with col1:
-        if st.button("📄 Generate PDF Report", key="btn_generate_pdf", width="stretch"):
-            with st.spinner("Compiling PDF audit report & SHA-256 cryptographic checksum..."):
+        generate = st.button(
+            "Generate On-Demand Partial Report" if partial else "📄 Generate PDF Report",
+            key="btn_generate_pdf", width="stretch",
+            help=(
+                "**What it does:** Compiles an audit-trail PDF (with version history, actions ledger, and quality metrics).\n\n"
+                "**When to use:** After running your desired pipeline stages for compliance sign-off or handoff.\n\n"
+                "**When NOT to use:** Before finalizing settings if you are still iterating."
+            ),
+        )
+        if generate or "pdf_bytes_cache" in st.session_state:
+            frame_id = _frame_fingerprint(df) if df is not None else None
+            context = (
+                metadata, st.session_state.get("processed_upload_fingerprint"),
+                [(r.metrics, r.issues) for r in results], action_ledger, audit_logs, frame_id,
+            )
+            fingerprint = None
+            if df is None or frame_id is not None:
+                fingerprint = hashlib.sha256(repr(context).encode("utf-8", errors="backslashreplace")).hexdigest()
+            if (
+                generate or fingerprint is None or st.session_state.get("pdf_fingerprint_cache") != fingerprint
+                or st.session_state.get("pdf_style_version") != _PDF_REPORT_STYLE_VERSION
+            ):
+                st.session_state.pop("pdf_bytes_cache", None)
+                st.session_state.pop("pdf_filename_cache", None)
+
+        if generate:
+            with st.spinner("Preparing audit report..."):
                 try:
-                    from modules.script_gen.exporter import export_audit_pdf
+                    if has_reportlab:
+                        from modules.script_gen.exporter import export_audit_pdf
 
-                    st.session_state.pop("pdf_bytes_cache", None)
-                    st.session_state.pop("pdf_filename_cache", None)
-                    report_payload = {
-                        "dataset": dataset_name,
-                        "versions": version_chain,
-                        "modules": [
-                            (name, result.dataset_version, result.status.value)
-                            for name, result in module_results.items()
-                        ],
-                        "actions": [
-                            action.to_dict() if hasattr(action, "to_dict") else str(action)
-                            for action in action_ledger
-                        ],
-                        "logs": list(map(str, audit_logs)),
-                    }
-                    report_fingerprint = hashlib.sha256(
-                        json.dumps(report_payload, sort_keys=True, default=str).encode("utf-8")
-                    ).hexdigest()
-                    report_dir = (
-                        DatasetManager().get_output_dir()
-                        / f"report_{report_fingerprint[:12]}"
-                    )
-                    artifact = export_audit_pdf(
-                        module_results=list(module_results.values()),
-                        actions=action_ledger,
-                        dataset_name=dataset_name,
-                        version_chain=version_chain,
-                        audit_logs=audit_logs,
-                        output_dir=report_dir,
-                    )
+                        # Even simultaneous requests for identical reports must not share a file.
+                        report_dir = tempfile.mkdtemp(prefix="report_", dir=DatasetManager().get_output_dir())
+                        artifact = export_audit_pdf(
+                            module_results=results, actions=action_ledger, audit_logs=audit_logs,
+                            dataset_name=dataset_name or "Not recorded", version_chain=version_chain,
+                            dataset_version=version_key, dataset_shape=shape, missing_stages=missing,
+                            output_dir=report_dir,
+                        )
+                        data, filename = Path(artifact.filepath).read_bytes(), artifact.filename
+                    else:
+                        data = json.dumps(metadata, ensure_ascii=False, indent=2).encode("utf-8")
+                        filename = "partial_audit_metadata.json"
 
-                    # Read binary bytes from generated file for Streamlit download button
-                    file_path = getattr(artifact, "filepath", None) or getattr(artifact, "file_path", None)
-                    if not file_path or not Path(file_path).is_file():
-                        raise FileNotFoundError("Generated PDF artifact was not found on disk.")
-
-                    st.session_state["pdf_bytes_cache"] = Path(file_path).read_bytes()
-                    st.session_state["pdf_filename_cache"] = artifact.filename
+                    st.session_state["pdf_bytes_cache"] = data
+                    st.session_state["pdf_filename_cache"] = filename
+                    st.session_state["pdf_fingerprint_cache"] = fingerprint
                     st.session_state["pdf_style_version"] = _PDF_REPORT_STYLE_VERSION
-
-                    st.success(f"✅ PDF generated — {artifact.filename} ({artifact.size_bytes} bytes).")
-                    sha_val = getattr(artifact, "sha256", None)
-                    if sha_val:
-                        st.caption(f"SHA-256 Checksum: `{sha_val[:16]}...`")
+                    st.success(f"Generated {filename} ({len(data):,} bytes).")
+                    st.caption(f"SHA-256: `{hashlib.sha256(data).hexdigest()}`")
                 except Exception as exc:
-                    st.error(f"PDF compilation failed: {exc}")
+                    st.error(f"Report generation failed: {exc}")
 
-        # Render Download Button if PDF is compiled in session state
         if "pdf_bytes_cache" in st.session_state:
+            label = "Download Partial Audit Report (PDF)" if partial else "⬇️ Click Here to Download PDF"
             st.download_button(
-                label="⬇️ Click Here to Download PDF",
+                label=label if has_reportlab else "Download Metadata-Only Partial Report (JSON)",
                 data=st.session_state["pdf_bytes_cache"],
-                file_name=st.session_state.get("pdf_filename_cache", "audit_report.pdf"),
-                mime="application/pdf",
+                file_name=st.session_state["pdf_filename_cache"],
+                mime="application/pdf" if has_reportlab else "application/json",
                 width="stretch",
                 key="btn_download_pdf_file",
+                on_click="ignore",
             )
 
     with col2:
-        st.markdown(f"**Status:** {len(module_results)} modules executed", unsafe_allow_html=True)
-        st.markdown(f"**Actions:** {len(action_ledger)} logged", unsafe_allow_html=True)
-        st.markdown(f"**Versions:** {len(version_chain)} active", unsafe_allow_html=True)
+        st.markdown(f"**Status:** {len(results)} module results recorded")
+        st.markdown(f"**Actions:** {len(action_ledger)} logged")
+        st.markdown(f"**Versions:** {len(version_chain)} recorded")
 
 
-def _pipeline_fingerprint(action_ledger: list) -> str:
-    """Identify the current dataset lineage and exact action queue."""
-    serialized_actions = [
-        action.to_dict() if hasattr(action, "to_dict") else str(action)
-        for action in action_ledger
-    ]
+def _pipeline_fingerprint(
+    version_key: str, versions: dict[str, pd.DataFrame], action_ledger: list[TransformationAction],
+    input_csv_path: str, df: pd.DataFrame | None,
+) -> str:
+    """Derive a session-private key for this dataset, lineage, ledger and input."""
+    state = st.session_state
+    if "_pipeline_session_key" not in state:
+        state["_pipeline_session_key"] = secrets.token_hex(32)
+    registered = version_key in versions
+    identity = state.get("processed_upload_fingerprint") if registered else None
+    if not identity:
+        source = versions.get("v0_raw") if registered else None
+        if source is None:
+            source = df if df is not None else versions.get(version_key)
+        identity = _frame_fingerprint(source) if isinstance(source, pd.DataFrame) else None
+        if identity is None:
+            return secrets.token_hex(32)
     payload = {
-        "dataset": st.session_state.get("current_filename"),
-        "active_version": st.session_state.get("active_version"),
-        "versions": list(st.session_state.get("dataset_versions", {})),
-        "actions": serialized_actions,
+        "session": state["_pipeline_session_key"],
+        "dataset": state.get("current_filename"),
+        "identity": identity,
+        "version": version_key,
+        "chain": list(versions),
+        "input_csv": input_csv_path,
+        "actions": [a.to_dict() for a in action_ledger],
     }
-    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    encoded = json.dumps(payload, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _render_pipeline_viewer() -> None:
-    """Renders the generated pipeline.py script with a 1-click manual trigger."""
+def _render_pipeline_viewer(
+    version_key: str, action_ledger: list[TransformationAction], df: pd.DataFrame | None = None,
+) -> None:
+    """Generate on demand or show the verified script for the current inputs."""
     st.markdown(section_header("⚙️ Generated Pipeline Script Viewer"), unsafe_allow_html=True)
+    state = st.session_state
+    dataset_name = str(state.get("current_filename") or "dataset")
+    filename = PureWindowsPath(dataset_name).name
+    input_csv_path = st.text_input(
+        "Input CSV path for pipeline.py", value=filename if filename.lower().endswith(".csv") else "input.csv",
+        help="Use the original CSV, or a CSV copy of the raw input for other formats. "
+             "This path is used only when you run the downloaded script locally.",
+    )
+    st.caption(
+        f"{len(action_ledger)} actions are logged. The script replays their validated snippets "
+        "and writes cleaned_dataset.csv."
+        if action_ledger else
+        "No actions are logged. Generate a starter that reads the CSV and writes cleaned_dataset.csv "
+        "without applying any transformations."
+    )
+    generate = st.button("Generate pipeline.py", key="btn_force_gen_script", width="stretch",
+                         disabled=not input_csv_path.strip())
+    if not input_csv_path.strip():
+        st.info("Enter the input CSV path to enable generation.")
+        return
 
-    # Clean path resolution via DatasetManager
-    output_dir = DatasetManager().get_output_dir()
-    action_ledger = st.session_state.get("action_ledger", [])
-    current_fingerprint = _pipeline_fingerprint(action_ledger)
-    pipeline_path = output_dir / f"pipeline_{current_fingerprint[:12]}.py"
+    try:
+        output_dir = DatasetManager().get_output_dir()
+        cached = state.get("pipeline_bytes_cache")
+        if not generate and cached is None and not (output_dir / "pipeline.py").is_file():
+            st.info("No pipeline.py is available. Select Generate pipeline.py to create it for these inputs.")
+            return
+        history = state.get("dataset_versions")
+        if not isinstance(history, dict):
+            history = {}
+        versions = {str(key): frame for key, frame in history.items()
+                    if isinstance(frame, pd.DataFrame) and not frame.empty}
+        fingerprint = _pipeline_fingerprint(version_key, versions, action_ledger, input_csv_path, df)
+        if generate:
+            version_chain = list(versions)
+            if version_key and version_key not in version_chain:
+                version_chain.append(version_key)
+            with st.spinner("Validating and generating pipeline.py..."):
+                pipeline_bytes = code_builder.build_pipeline(
+                    action_ledger, dataset_name=dataset_name, version_chain=version_chain,
+                    input_csv_path=input_csv_path, output_dir=output_dir, fingerprint=fingerprint,
+                )
+            st.success("Generated output/pipeline.py. No code was executed.")
+        elif cached is not None and state.get("pipeline_fingerprint_cache") == fingerprint:
+            pipeline_bytes = cached
+        else:
+            pipeline_bytes = code_builder.read_matching_pipeline(output_dir, fingerprint)
+    except (OSError, TypeError, ValueError) as exc:
+        st.error("Could not prepare pipeline.py. No new script was published.")
+        st.text(str(exc))
+        return
 
-    # Manual trigger button: synthesize pipeline script from logged actions
-    col_gen, _ = st.columns([1, 2])
-    with col_gen:
-        if st.button("⚡ Synthesize pipeline.py Code", key="btn_force_gen_script", width="stretch"):
-            with st.spinner("Synthesizing pipeline.py code..."):
-                try:
-                    from modules.script_gen.exporter import export_pipeline_script
-                    artifact = export_pipeline_script(
-                        actions=action_ledger,
-                        output_path=pipeline_path,
-                        dataset_name=st.session_state.get(
-                            "current_filename", "dataset"
-                        ),
-                        version_chain=list(
-                            st.session_state.get("dataset_versions", {})
-                        ),
-                        input_csv_path=Path(
-                            st.session_state.get("current_filename") or "input.csv"
-                        ).name,
-                    )
-                    pipeline_bytes = Path(artifact.filepath).read_bytes()
-                    st.session_state["pipeline_bytes_cache"] = pipeline_bytes
-                    st.session_state["pipeline_fingerprint_cache"] = current_fingerprint
-                    st.success("✅ pipeline.py generated successfully!")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Script synthesis failed: {exc}")
-
-    pipeline_bytes = st.session_state.get("pipeline_bytes_cache")
-    cached_fingerprint = st.session_state.get("pipeline_fingerprint_cache")
-    if pipeline_bytes is not None and cached_fingerprint == current_fingerprint:
-        try:
-            pipeline_content = pipeline_bytes.decode("utf-8")
-            st.code(pipeline_content, language="python")
-            st.caption(f"File: `pipeline.py` ({len(pipeline_bytes)} bytes)")
-            st.download_button(
-                label="⬇️ Download pipeline.py",
-                data=pipeline_bytes,
-                file_name="pipeline.py",
-                mime="text/x-python",
-                width="stretch",
-                key="download_pipeline_script",
-            )
-        except Exception as exc:
-            st.warning(f"Could not load pipeline viewer: {exc}")
-    else:
-        st.info(
-            "No pipeline script has been generated for the current dataset and action queue. "
-            "Click '⚡ Synthesize pipeline.py Code' above to create it."
-        )
+    if pipeline_bytes is None:
+        st.info("No matching pipeline.py is available. Select Generate pipeline.py to create it for these inputs.")
+        return
+    state["pipeline_bytes_cache"] = pipeline_bytes
+    state["pipeline_fingerprint_cache"] = fingerprint
+    st.code(pipeline_bytes.decode("utf-8"), language="python")
+    st.caption(f"File: `pipeline.py` ({len(pipeline_bytes):,} bytes)")
+    st.download_button(
+        "Download pipeline.py", data=pipeline_bytes, file_name="pipeline.py", mime="text/x-python",
+        width="stretch", key="download_pipeline_script", on_click="ignore",
+    )
 
 
 # ==========================================
@@ -381,36 +429,47 @@ def _render_pipeline_viewer() -> None:
 # ==========================================
 
 def render_export_tab(
-    df: pd.DataFrame,
-    module_results: dict,
-    action_ledger: list,
-    audit_logs: list
+    df: pd.DataFrame | None,
+    module_results: dict | None = None,
+    action_ledger: list | None = None,
+    audit_logs: list | None = None,
 ) -> None:
-    """Renders Export & Versioning Studio (Tab 5)."""
+    """Render the tabular dataset, audit report, replay script, and run history."""
     render_tab_guidance_header(
         title="Export & Versioning Studio",
-        objective="Export cleaned datasets, audit documentation, and reproducible code.",
+        objective="Download the selected tabular dataset, audit its transformations, and reproduce the cleaning steps.",
         methodology=(
             "Compiles the immutable TransformationAction ledger into standalone "
             "pipeline.py scripts, ReportLab PDF executive reports, and Parquet/CSV/XLSX."
         ),
-        deliverable="Downloadable cleaned dataset, audit_report.pdf, and pipeline.py.",
+        deliverable="CSV, Excel or Parquet data, an audit report, and a validated pipeline.py replay script.",
     )
-    st.markdown("# 📤 Export & Versioning Studio", unsafe_allow_html=True)
+    st.markdown("# 📤 Export & Versioning Studio")
 
-    _render_action_queue()
-    _render_audit_log()
+    if module_results is None:
+        module_results = st.session_state.get("module_results") or {}
+    if action_ledger is None:
+        action_ledger = st.session_state.get("action_ledger") or []
+    if audit_logs is None:
+        audit_logs = st.session_state.get("audit_logs") or []
 
-    export_version, clean_df = _get_latest_transformed_df()
+    export_version, clean_df = _resolve_active_dataframe(df)
     if clean_df is not None:
         rows, columns = clean_df.shape
-        st.info(
-            f"Exporting active version: **{export_version}** "
-            f"({rows:,} rows × {columns:,} cols)"
-        )
+        selected = st.session_state.get("active_version")
+        notice = "The selected version has no exportable data. " if selected is not None and str(selected) != export_version else ""
+        st.info(f"{notice}Exporting **{export_version}** ({rows:,} rows × {columns:,} columns).")
         _render_download_buttons(clean_df, version_key=export_version)
     else:
-        _render_download_buttons()
+        st.info("No non-empty dataset to download. Upload a CSV or XLSX in the sidebar, or select a tabular version with rows and columns.")
 
-    _render_pdf_report_generator()
-    _render_pipeline_viewer()
+    st.divider()
+    _render_pdf_report_generator(clean_df, export_version, module_results, action_ledger, audit_logs)
+    st.divider()
+    _render_pipeline_viewer(export_version, action_ledger, clean_df)
+    st.divider()
+    ledger, log = st.columns(2)
+    with ledger:
+        _render_action_queue(action_ledger)
+    with log:
+        _render_audit_log(audit_logs)

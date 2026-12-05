@@ -38,19 +38,26 @@ def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
             ),
             key="impute_global_strategy",
             help=(
-                "**Auto CV**: Per-column cross-validation RMSE benchmark (recommended).\n\n"
-                "**KNN**: K-Nearest Neighbors using all numeric features.\n\n"
-                "**MICE Ridge**: Iterative imputation with Bayesian Ridge.\n\n"
-                "**MICE RF**: Iterative imputation with Random Forest (slower, non-linear).\n\n"
-                "**Median/Mean**: Univariate for numeric columns.\n\n"
-                "**Most Frequent**: Mode imputation for categorical."
+                "**What it does:** Chooses how missing (`NaN`/null) values are filled to create `v2_imputed`.\n\n"
+                "**When to use:**\n"
+                "- **auto_cv (Recommended):** Benchmarks strategies per column via cross-validation RMSE and picks the lowest-error method automatically.\n"
+                "- **knn / mice_ridge:** Use when numeric columns are correlated so neighbors/regressors predict missing cells accurately.\n"
+                "- **mice_rf:** Use for non-linear tabular relationships (slower on large tables).\n"
+                "- **median / mean:** Use for ultra-fast baselines or skewed numeric distributions (`median` resists outliers).\n"
+                "- **most_frequent:** Use for categorical/string columns.\n\n"
+                "**When NOT to use:** Avoid `mean` on heavily skewed/outlier-rich columns, and avoid `mice_rf` on 100k+ row tables if speed matters."
             ),
         )
         st.session_state["cfg_impute_strategy"] = strategy
 
     with col2:
         st.markdown("<br>", unsafe_allow_html=True)
-        run_impute = st.button("🔧 Run Imputation", key="btn_run_impute", width="stretch")
+        run_impute = st.button(
+            "🔧 Run Imputation",
+            key="btn_run_impute",
+            width="stretch",
+            help="Fills missing values using the selected strategy and registers `v2_imputed`.",
+        )
 
     with st.expander("Advanced Options", expanded=False):
         col_a, col_b = st.columns(2)
@@ -59,7 +66,11 @@ def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
                 "Add MNAR indicator columns",
                 value=st.session_state.get("cfg_mnar_indicators", True),
                 key="impute_mnar_toggle",
-                help="Creates binary {col}_is_missing columns for features with ≥15% missingness.",
+                help=(
+                    "**What it does:** Appends binary `{col}_is_missing` flags (`0`/`1`) for columns with ≥15% missingness.\n\n"
+                    "**When to use:** When missingness itself carries signal (MNAR — e.g. blank income means unemployed) so ML models preserve that signal.\n\n"
+                    "**When NOT to use:** When missingness is purely random sensor drop or downstream schemas require fixed column counts."
+                ),
             )
             st.session_state["cfg_mnar_indicators"] = add_mnar
         with col_b:
@@ -67,7 +78,11 @@ def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
                 "Drop columns ≥95% missing",
                 value=st.session_state.get("cfg_drop_high_missing", False),
                 key="impute_drop_toggle",
-                help="Removes features exceeding 95% missingness before imputation.",
+                help=(
+                    "**What it does:** Removes columns where ≥95% of values are null before imputation.\n\n"
+                    "**When to use:** Mostly empty columns whose imputation would just fabricate constant/noisy guesses.\n\n"
+                    "**When NOT to use:** Sparse medical/event columns where the rare non-null 2% is critical."
+                ),
             )
             st.session_state["cfg_drop_high_missing"] = drop_high
 

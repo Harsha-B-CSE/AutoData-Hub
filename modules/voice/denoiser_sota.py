@@ -26,11 +26,19 @@ _MODEL_FILENAMES = (
 )
 
 
-def _voice_model_root() -> Path:
+def _voice_model_roots() -> tuple[Path, ...]:
     configured = os.getenv("AUTODATA_VOICE_MODEL_DIR")
     if configured:
-        return Path(configured).expanduser().resolve()
-    return Path(__file__).resolve().parents[2] / "models" / "voice"
+        return (Path(configured).expanduser().resolve(),)
+    project_root = Path(__file__).resolve().parents[2]
+    return (
+        project_root / "models" / "voice",
+        project_root / "storage" / "models" / "voice",
+    )
+
+
+def _voice_model_root() -> Path:
+    return _voice_model_roots()[0]
 
 
 def _resolve_model_path(device_ctx: dict[str, Any]) -> Path | None:
@@ -41,13 +49,18 @@ def _resolve_model_path(device_ctx: dict[str, Any]) -> Path | None:
         if require_onnx and path.suffix.lower() != ".onnx":
             return None
         return path if path.is_file() else None
-    root = _voice_model_root()
+    voice_dir = device_ctx.get("voice_model_dir")
+    roots = (Path(str(voice_dir)).expanduser().resolve(),) if voice_dir else _voice_model_roots()
     filenames = (
         tuple(name for name in _MODEL_FILENAMES if name.endswith(".onnx"))
         if require_onnx
         else _MODEL_FILENAMES
     )
-    return next((root / name for name in filenames if (root / name).is_file()), None)
+    for root in roots:
+        match = next((root / name for name in filenames if (root / name).is_file()), None)
+        if match is not None:
+            return match
+    return None
 
 
 def get_deepfilternet3_status(device_ctx: dict | None = None) -> Dict[str, Any]:
@@ -167,10 +180,23 @@ class StreamingSpectralGate:
 def _load_onnx_session(model_path: str, providers: tuple[str, ...]):
     import onnxruntime as ort  # type: ignore
 
+    # GPU-first ordering even if a caller passed the CPU fallback first.
+    providers = tuple(sorted(
+        dict.fromkeys(providers),
+        key=lambda name: 0 if name == "CUDAExecutionProvider" else 1 if name == "CPUExecutionProvider" else 99,
+    ))
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
-    return ort.InferenceSession(model_path, sess_options=options, providers=list(providers))
+    try:
+        return ort.InferenceSession(model_path, sess_options=options, providers=list(providers))
+    except Exception:
+        if "CUDAExecutionProvider" not in providers or "CPUExecutionProvider" not in providers:
+            raise
+        # Never lose the enhancement when a CUDA session cannot initialize.
+        return ort.InferenceSession(
+            model_path, sess_options=options, providers=["CPUExecutionProvider"]
+        )
 
 
 def _shape_onnx_waveform(audio: np.ndarray, input_meta: Any) -> np.ndarray:
@@ -216,17 +242,128 @@ def _extract_model_waveform(output: Any, expected_samples: int) -> np.ndarray:
     return np.clip(result, -1.0, 1.0).astype(np.float32, copy=False)
 
 
+def _build_erb_filterbank(sr: int = 48_000, n_freqs: int = 481, n_erb: int = 32) -> np.ndarray:
+    """Build normalized ERB filterbank matrix of shape (n_freqs, n_erb)."""
+    def _hz2erb(f: float) -> float:
+        return float(9.265 * np.log(1.0 + f / (24.7 * 9.265)))
+
+    def _erb2hz(e: np.ndarray) -> np.ndarray:
+        return 24.7 * 9.265 * (np.exp(e / 9.265) - 1.0)
+
+    erb_edges = np.linspace(_hz2erb(0.0), _hz2erb(sr / 2.0), n_erb + 1)
+    hz_edges = _erb2hz(erb_edges)
+    freqs = np.linspace(0.0, sr / 2.0, n_freqs)
+    fb = np.zeros((n_freqs, n_erb), dtype=np.float32)
+    for band in range(n_erb):
+        mask = (freqs >= hz_edges[band]) & (freqs <= hz_edges[band + 1])
+        if not np.any(mask):
+            idx = int(np.argmin(np.abs(freqs - 0.5 * (hz_edges[band] + hz_edges[band + 1]))))
+            fb[idx, band] = 1.0
+        else:
+            fb[mask, band] = 1.0 / float(np.sum(mask))
+    return fb
+
+
+def _run_deepfilternet3_erb_onnx(
+    session: Any,
+    audio_48k: np.ndarray,
+    attenuation_db: float,
+) -> np.ndarray:
+    """Execute standard DeepFilterNet3 ERB+DF ONNX graph on 48 kHz mono audio."""
+    df_sr = 48_000
+    n_fft = 960
+    hop = 480
+    df_bins = 96
+    df_order = 5
+
+    if audio_48k.size < n_fft:
+        padded = np.pad(audio_48k, (0, n_fft - audio_48k.size))
+    else:
+        padded = audio_48k
+
+    _, _, zxx = stft(
+        padded,
+        fs=df_sr,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop,
+        nfft=n_fft,
+        boundary="zeros",
+        padded=True,
+    )
+    spec = zxx.T  # (S, 481)
+    n_frames, n_freqs = spec.shape
+    fb = _build_erb_filterbank(sr=df_sr, n_freqs=n_freqs, n_erb=32)
+
+    mag = np.abs(spec)
+    erb = np.log10(np.maximum(mag @ fb, 1e-10))
+    erb_norm = (erb - np.mean(erb, axis=0, keepdims=True)) / (np.std(erb, axis=0, keepdims=True) + 1e-6)
+    feat_erb = erb_norm[np.newaxis, np.newaxis, :, :].astype(np.float32)
+
+    df_spec = spec[:, :df_bins]
+    df_scale = np.sqrt(np.mean(np.abs(df_spec) ** 2, axis=0, keepdims=True)) + 1e-6
+    df_spec_n = df_spec / df_scale
+    feat_spec = np.stack([df_spec_n.real, df_spec_n.imag], axis=0)[np.newaxis, :, :, :].astype(np.float32)
+
+    _, erb_mask, coefs = session.run(None, {"feat_erb": feat_erb, "feat_spec": feat_spec})
+    # erb_mask: (1, 1, S, 32) -> project back to (S, 481)
+    mask_32 = np.clip(np.asarray(erb_mask[0, 0], dtype=np.float32), 0.0, 1.0)
+    fb_sum = np.maximum(np.sum(fb, axis=1, keepdims=True), 1e-8)
+    mask_full = (mask_32 @ (fb / fb_sum).T)
+
+    # Apply attenuation floor based on attenuation_db
+    atten_floor = float(10.0 ** (-float(np.clip(attenuation_db, 0.0, 60.0)) / 20.0))
+    mask_full = np.maximum(mask_full, atten_floor)
+    enhanced_spec = spec * mask_full
+
+    # Apply 5-tap complex Deep Filtering on lowest 96 bins
+    coefs_arr = np.asarray(coefs[0], dtype=np.float32).reshape(n_frames, df_bins, df_order, 2)
+    complex_coefs = coefs_arr[..., 0] + 1j * coefs_arr[..., 1]
+    padded_low = np.pad(spec[:, :df_bins], ((df_order - 1, 0), (0, 0)), mode="constant")
+    df_out = np.zeros((n_frames, df_bins), dtype=np.complex64)
+    for tap in range(df_order):
+        df_out += padded_low[df_order - 1 - tap : df_order - 1 - tap + n_frames] * complex_coefs[:, :, tap]
+    enhanced_spec[:, :df_bins] = 0.5 * enhanced_spec[:, :df_bins] + 0.5 * df_out
+
+    _, recon = istft(
+        enhanced_spec.T,
+        fs=df_sr,
+        window="hann",
+        nperseg=n_fft,
+        noverlap=n_fft - hop,
+        nfft=n_fft,
+        input_onesided=True,
+        boundary=True,
+    )
+    recon = np.asarray(recon[: audio_48k.size], dtype=np.float32)
+    if recon.size < audio_48k.size:
+        recon = np.pad(recon, (0, audio_48k.size - recon.size))
+    if not np.all(np.isfinite(recon)):
+        raise ValueError("DeepFilterNet3 ONNX output contains non-finite samples.")
+    peak = float(np.max(np.abs(recon))) if recon.size else 0.0
+    if peak > 1.05:
+        recon = recon / peak
+    return np.clip(recon, -1.0, 1.0).astype(np.float32, copy=False)
+
+
 def _run_onnx(
     model_path: Path,
     audio: np.ndarray,
     attenuation_db: float,
     device_ctx: dict[str, Any],
+    *,
+    input_sr: int = DEEPFILTERNET_SAMPLE_RATE,
 ) -> np.ndarray:
     providers = tuple(device_ctx.get("providers") or ["CPUExecutionProvider"])
     session = _load_onnx_session(str(model_path), providers)
     inputs = list(session.get_inputs())
     if not inputs:
         raise ValueError("ONNX model declares no inputs.")
+    input_names = {meta.name for meta in inputs}
+    if {"feat_erb", "feat_spec"}.issubset(input_names):
+        audio_48k = resample_audio(audio, int(input_sr), 48_000) if int(input_sr) != 48_000 else audio
+        enhanced_48k = _run_deepfilternet3_erb_onnx(session, audio_48k, attenuation_db)
+        return resample_audio(enhanced_48k, 48_000, int(input_sr)) if int(input_sr) != 48_000 else enhanced_48k
     feed: dict[str, np.ndarray] = {
         inputs[0].name: _shape_onnx_waveform(audio, inputs[0])
     }
@@ -359,6 +496,11 @@ def apply_deepfilternet3_sota(
         "status": status,
         "tier_requested": "tier2",
         "tier_used": tier_used,
+        "engine_used": (
+            "SOTA_Neural_DeepFilterNet3"
+            if tier_used == "tier2"
+            else "Tier1_STFT_Spectral_Gating"
+        ),
         "model": "DeepFilterNet3",
         "model_contract": "end_to_end_waveform_16khz_v1",
         "model_path": str(model_path) if model_path else None,

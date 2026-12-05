@@ -33,8 +33,17 @@ from core.dataset_manager import (
     DatasetVersionInfo,
     DeliverableArtifact,
 )
+from core.model_registry import (
+    ExecutionTier,
+    ModelMeta,
+    ModelRegistry,
+)
 
 __all__ = [
+    # Model Registry & Fallback Resolution
+    "ExecutionTier",
+    "ModelMeta",
+    "ModelRegistry",
     # Schema Inference & Dataclass Contracts
     "ExecutionStatus",
     "TransformationAction",

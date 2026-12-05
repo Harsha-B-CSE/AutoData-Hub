@@ -35,7 +35,11 @@ def render_tab_sharpness(uploaded_file) -> None:
         value=100.0,
         step=1.0,
         key="image_sharpness_cutoff",
-        help="Images below this threshold are classified as blurry.",
+        help=(
+            "**What it does:** Sets the edge-sharpness threshold below which an image is flagged as `BLURRY`.\n\n"
+            "**When to raise (150–300):** High-detail inspection (OCR/text, architecture, medical scans) where slight softness matters.\n\n"
+            "**When to lower (20–80):** Shallow depth-of-field portraits, bokeh backgrounds, or smooth night skies — high cutoffs misclassify intentional blur."
+        ),
     )
     if "image_focus_metrics" not in st.session_state:
         st.session_state["image_focus_metrics"] = evaluate_sharpness_laplacian(image_bgr)

@@ -23,12 +23,15 @@ class TemporalColorStabilizer:
         self,
         alpha: float = DEFAULT_EMA_ALPHA,
         method: str = "gray_world",
+        *,
+        record_history: bool = True,
     ) -> None:
         alpha_val = float(alpha)
         if not np.isfinite(alpha_val) or not (0.0 < alpha_val <= 1.0):
             raise ValueError("EMA smoothing factor alpha must lie in (0, 1].")
         self.alpha = alpha_val
         self.method = str(method or "gray_world")
+        self._record_history = record_history
         self._ema_gains: np.ndarray | None = None
         self.gain_history: List[List[float]] = []
 
@@ -61,7 +64,8 @@ class TemporalColorStabilizer:
             ).astype(np.float32)
 
         self._ema_gains = smoothed_gains
-        self.gain_history.append([float(x) for x in smoothed_gains])
+        if self._record_history:
+            self.gain_history.append([float(x) for x in smoothed_gains])
 
         if frame_bgr.ndim == 3 and frame_bgr.shape[2] == 4:
             bgr = frame_bgr[:, :, :3]

@@ -21,6 +21,7 @@ storage/intermediate/*
 !storage/intermediate/.gitkeep
 storage/processed/*
 !storage/processed/.gitkeep
+storage/out/
 storage/scratch/*
 !storage/scratch/.gitkeep
 .env

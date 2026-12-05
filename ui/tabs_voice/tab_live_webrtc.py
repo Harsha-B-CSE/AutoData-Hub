@@ -245,6 +245,11 @@ def render_tab_live_webrtc() -> None:
         value=12.0,
         step=1.0,
         key="voice_live_attenuation_db",
+        help=(
+            "**What it does:** Real-time background noise suppression depth on 10–20 ms microphone frames.\n\n"
+            "**When to raise (15–25 dB):** Fan/room hum in open rooms.\n\n"
+            "**When to lower (4–12 dB):** Quiet rooms or fast speech so soft word endings aren't clipped."
+        ),
     )
     boost_db = control_b.slider(
         "Live Output Boost (dB)",
@@ -253,6 +258,11 @@ def render_tab_live_webrtc() -> None:
         value=0.0,
         step=0.5,
         key="voice_live_boost_db",
+        help=(
+            "**What it does:** Real-time microphone makeup gain capped at `-0.5 dBTP`.\n\n"
+            "**When to use:** Quiet laptop mics.\n\n"
+            "**When NOT to use (leave 0 dB):** Without headphones (high gain causes speaker-to-mic feedback) or on loud headset mics."
+        ),
     )
 
     try:

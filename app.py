@@ -7,8 +7,10 @@ Pipeline: Ingestion → Health Audit → Privacy Firewall → Imputation → Ano
 
 from __future__ import annotations
 
+from html import escape
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 from ui.theme import inject_theme, COLORS
@@ -229,24 +231,15 @@ def main() -> None:
 
 def render_tabular_app(uploaded_file=None) -> None:
     """Render the 5-stage Tabular MLOps preprocessing workspace."""
-    if (
-        isinstance(uploaded_file, dict)
-        and "v0_raw" in uploaded_file
-        and uploaded_file.get("v0_raw") is not None
-    ):
-        versions = uploaded_file
-    elif (
-        "v0_raw" in st.session_state.get("dataset_versions", {})
-        and st.session_state.get("dataset_versions")["v0_raw"] is not None
-    ):
-        versions = st.session_state["dataset_versions"]
-    else:
+    versions = uploaded_file if isinstance(uploaded_file, dict) else st.session_state.get("dataset_versions", {})
+    versions = {key: frame for key, frame in versions.items() if isinstance(frame, pd.DataFrame)} if isinstance(versions, dict) else {}
+    if not versions:
         _render_landing_page(active_modality="tabular")
         return
 
     active_ver = st.session_state.get("active_version")
-    if active_ver not in versions or versions[active_ver] is None:
-        active_ver = "v0_raw"
+    if active_ver not in versions:
+        active_ver = next(reversed(versions))
         st.session_state["active_version"] = active_ver
 
     active_df = versions[active_ver].copy(deep=True)
@@ -285,7 +278,7 @@ def render_tabular_app(uploaded_file=None) -> None:
     with tabs[1]:
         privacy_result = module_results.get("privacy")
         privacy_tr = transform_results.get("privacy")
-        privacy_source = versions["v0_raw"].copy(deep=True)
+        privacy_source = versions["v0_raw"].copy(deep=True) if "v0_raw" in versions else None
         render_privacy_tab(
             privacy_source,
             module_result=privacy_result,
@@ -455,7 +448,7 @@ def _render_header_bar(active_ver: str, df) -> None:
         "v2_imputed": "🟡 v2_imputed (Imputed)",
         "v3_anomaly": "🔴 v3_anomaly (Anomaly-Flagged)",
     }
-    ver_label = version_badges.get(active_ver, f"⚪ {active_ver}")
+    ver_label = version_badges.get(active_ver, f"⚪ {escape(str(active_ver))}")
 
     st.markdown(
         f"""

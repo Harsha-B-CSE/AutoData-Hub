@@ -216,7 +216,8 @@ def test_video_pipeline_returns_standardized_transform_result(tmp_path: Path):
     assert result.module_result.metrics["scene_cut_count"] >= 1
 
 
-def test_app_routes_all_four_modalities_including_video(tmp_path: Path):
+def test_app_routes_all_four_modalities_including_video(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
     for name in ("clip.mp4", "clip.avi", "clip.mov", "clip.mkv", "clip.webm"):
         assert detect_file_modality(name) == "video"
 

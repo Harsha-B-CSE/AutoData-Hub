@@ -285,7 +285,14 @@ def test_voice_workspace_enhances_and_prepares_24bit_wav():
     ).click().run(timeout=60)
     assert not app.exception
     assert app.session_state["voice_enhanced_audio"].shape == (audio.size * 3,)
-    assert app.session_state["voice_transform_result"].status.value == "partial"
+    from core.model_registry import ExecutionTier, ModelRegistry
+
+    expected_status = (
+        "success"
+        if ModelRegistry.resolve_tier("mp_senet") == ExecutionTier.SOTA_NEURAL
+        else "partial"
+    )
+    assert app.session_state["voice_transform_result"].status.value == expected_status
     assert app.session_state["voice_module_result"].metrics["decoder"] == "wave"
     assert app.session_state["voice_module_result"].metrics["mode"] == "file_offline"
     assert app.session_state["voice_module_result"].metrics["booster_true_peak_dbfs"] <= -0.49

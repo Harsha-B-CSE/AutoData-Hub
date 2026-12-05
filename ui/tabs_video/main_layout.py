@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import streamlit as st
 
+from core.model_registry import ExecutionTier, ModelRegistry
 from core.schema_inference import ExecutionStatus
 from modules.image.color_engine import COLOR_GRADING_PRESETS
+from modules.image.neural_restoration import MODEL_REGISTRY
+from modules.video.artifacts import publish_video_artifacts
+from modules.video.keyframe_extractor import StagedVideoUpload, open_video_source
 from modules.video.pipeline_video import process_video_pipeline
 from ui.tabs_video.tab_video_color import render_tab_video_color
 from ui.tabs_video.tab_video_export import render_tab_video_export
@@ -38,33 +43,141 @@ def render_video_app(uploaded_file) -> None:
         else:
             upload_id = id(source)
     fingerprint = (source_name, upload_id)
-    if st.session_state.get("video_source_fingerprint") != fingerprint:
-        st.session_state["video_source_fingerprint"] = fingerprint
-        st.session_state.pop("video_transform_result", None)
-        st.session_state.pop("video_color_inspect_idx", None)
+    state = st.session_state
+    changed = state.get("video_source_fingerprint") != fingerprint
+    state["video_source_fingerprint"] = fingerprint
 
     c1, c2, c3, c4 = st.columns(4)
-    stride = c1.number_input("Frame Stride", min_value=1, max_value=60, value=5, step=1, key="video_stride")
-    scene_thresh = c2.slider("Scene Cut d_corr", 0.2, 0.95, 0.65, 0.05, key="video_scene_thresh")
-    ema_alpha = c3.slider("EMA Alpha (α)", 0.05, 0.50, 0.15, 0.05, key="video_ema_alpha")
-    preset = c4.selectbox("Color Preset", options=list(COLOR_GRADING_PRESETS), key="video_color_preset")
+    stride = c1.number_input(
+        "Frame Stride",
+        min_value=1,
+        max_value=60,
+        value=5,
+        step=1,
+        key="video_stride",
+        help=(
+            "**What it does:** Samples every *N*-th video frame for keyframe analysis, blur diagnostics, and neural keyframe export.\n\n"
+            "**When to lower (1–3):** Fast-moving action, brief micro-cuts, or short clips (<30s).\n\n"
+            "**When to raise (10–30):** Long videos (>2 min) to cover the full timeline inside the working memory cap (`120` keyframes max). Full MP4 export still encodes every frame."
+        ),
+    )
+    scene_thresh = c2.slider(
+        "Scene Cut d_corr",
+        0.2,
+        0.95,
+        0.65,
+        0.05,
+        key="video_scene_thresh",
+        help=(
+            "**What it does:** Sets the 3D HSV color-histogram Pearson correlation threshold (`d_corr`). When frame-to-frame similarity drops *below* this value, a scene cut is marked and EMA color smoothing resets.\n\n"
+            "**When to raise (0.75–0.90):** Smooth transitions or similar-colored shots that aren't triggering cuts.\n\n"
+            "**When to lower (0.30–0.55) or avoid raising:** Fast handheld camera pans, flashes, or strobe lighting that falsely trigger scene cuts mid-shot."
+        ),
+    )
+    ema_alpha = c3.slider(
+        "EMA Alpha (α)",
+        0.05,
+        0.50,
+        0.15,
+        0.05,
+        key="video_ema_alpha",
+        help=(
+            "**What it does:** Controls Exponential Moving Average smoothing strength for automatic white balance across frames (`gain_t = α·new + (1-α)·prev`).\n\n"
+            "**When to lower (0.05–0.15):** Flickering indoor LED/fluorescent lights or steady tripod shots needing rock-solid color continuity.\n\n"
+            "**When to raise (0.30–0.50):** Rapid lighting changes within a single take (walking from indoor shade to bright sunlight) where slow smoothing lags behind."
+        ),
+    )
+    preset = c4.selectbox(
+        "Color Preset",
+        options=list(COLOR_GRADING_PRESETS),
+        key="video_color_preset",
+        help=(
+            "**What it does:** Applies an ASC CDL filmic color grade across the entire MP4 and keyframe archive.\n\n"
+            "**When to use Presets:** Stylizing raw footage (`Teal & Orange`, `Vintage Film`, `Cold Cyberpunk`).\n\n"
+            "**When to use `Custom` (neutral):** Dataset preprocessing or documentary footage where only temporal white-balance stabilization should run without stylistic tinting."
+        ),
+    )
 
-    if st.button("Run Video Analysis & Color Pipeline", type="primary", width="stretch", key="video_run_pipeline"):
-        st.session_state.pop("video_transform_result", None)
-        st.session_state.pop("video_color_inspect_idx", None)
-        with st.spinner("Decoding video stream and running temporal diagnostics..."):
-            result = process_video_pipeline(
-                uploaded_file,
-                sample_every_n_frames=int(stride),
-                scene_cut_threshold=float(scene_thresh),
-                ema_alpha=float(ema_alpha),
-                apply_grading=(preset != "Custom"),
-                preset=preset,
-                dataset_version=source_name,
-            )
-        st.session_state["video_transform_result"] = result
+    sota_ready = (
+        ModelRegistry.resolve_tier("real-esrgan") == ExecutionTier.SOTA_NEURAL
+        or ModelRegistry.resolve_tier("nafnet") == ExecutionTier.SOTA_NEURAL
+    )
+    tier_options = [
+        "⚡ Tier-1: Classical Fast (HSV + EMA + Optical Flow)",
+        "🚀 Tier-2: SOTA Neural Keyframe Enhancement (ONNX)",
+    ]
+    t1, t2 = st.columns([1.4, 1.6])
+    selected_tier_label = t1.radio(
+        "Video Processing Tier",
+        options=tier_options,
+        index=1 if sota_ready else 0,
+        horizontal=True,
+        key="video_processing_tier",
+        help=(
+            "**What it does:** Chooses between fast classical video analysis (**Tier-1**) and neural ONNX keyframe enhancement (**Tier-2**) alongside temporal color stabilization.\n\n"
+            "**When to use Tier-2:** Noisy, compressed, or soft footage where you want neural keyframe restoration in **EMA Color Grading** & **Frames (.zip)**.\n\n"
+            "**When to use Tier-1:** High-FPS or long clips where speed matters and you only need scene cuts, blur triage, and full 1080p color stabilization."
+        ),
+    )
+    processing_tier = "tier2" if selected_tier_label == tier_options[1] else "tier1"
+    video_neural_models = [
+        name for name in MODEL_REGISTRY
+        if not MODEL_REGISTRY[name].get("fallback_only") and "DarkIR" not in name
+    ]
+    neural_model = t2.selectbox(
+        "Neural Keyframe Model (Tier-2)",
+        options=video_neural_models,
+        index=(
+            video_neural_models.index("Real-ESRGAN (4x Super-Res)")
+            if "Real-ESRGAN (4x Super-Res)" in video_neural_models
+            else 0
+        ),
+        disabled=(processing_tier != "tier2"),
+        key="video_neural_model",
+        help=(
+            "**What it does:** Selects which ONNX deep-learning model restores sampled keyframes when **Tier-2** is active.\n\n"
+            "- **Real-ESRGAN (Recommended for Video):** Lightweight (~4.8 MB), fastest warm inference (~20 ms/tile), great compression cleanup.\n"
+            "- **NAFNet (1×):** Fine sensor denoising & mild blur cleanup without 4× texture synthesis.\n"
+            "- **Restormer / SwinIR:** Heavy camera-shake deblurring & detailed textures (slower on CPU — use higher **Frame Stride**)."
+        ),
+    )
 
-    result = st.session_state.get("video_transform_result")
+    st.caption("Run publishes the processed movie and sampled frames to the shared storage/out/ folder, replacing the previous pair.")
+    run = st.button(
+        "Run Video Analysis & Color Pipeline",
+        type="primary",
+        width="stretch",
+        key="video_run_pipeline",
+        help="Runs streamed keyframe extraction, HSV scene cuts, optical-flow blur triage, optional Tier-2 neural restoration, EMA color stabilization, and full 1080p MP4 encoding.",
+    )
+    if changed or run:
+        for key in ("video_transform_result", "video_color_inspect_idx", "video_output_path", "video_zip_path",
+                    "video_artifact_signatures", "video_export_error"):
+            state.pop(key, None)
+    if run:
+        try:
+            with open_video_source(uploaded_file) as (path, name):
+                # Stage an upload once for both decoders, preserving its original memory charge.
+                analysis_source = path if isinstance(uploaded_file, (str, Path)) else StagedVideoUpload(path, name)
+                with st.spinner("Analyzing keyframes and temporal color..."):
+                    result = process_video_pipeline(
+                        analysis_source, sample_every_n_frames=int(stride), scene_cut_threshold=float(scene_thresh),
+                        ema_alpha=float(ema_alpha), apply_grading=(preset != "Custom"), preset=preset,
+                        processing_tier=processing_tier, neural_model=neural_model,
+                        dataset_version=source_name,
+                    )
+                state["video_transform_result"] = result
+                if result.status != ExecutionStatus.FAILED:
+                    with st.spinner("Encoding the full 1080p MP4 and publishing the frame archive..."):
+                        video, archive = publish_video_artifacts(path, result, source_name)
+                    state.update(video_output_path=video, video_zip_path=archive,
+                                 video_artifact_signatures=result.metadata["video_artifact_signatures"])
+        except Exception as exc:
+            state["video_export_error"] = f"No video deliverables were published for this run: {exc}"
+
+    if state.get("video_export_error"):
+        st.error(state["video_export_error"])
+    result = state.get("video_transform_result")
     if result is None:
         st.info("Configure parameters above and click **Run Video Analysis & Color Pipeline**.")
         return
@@ -82,7 +195,7 @@ def render_video_app(uploaded_file) -> None:
         "🔍 Temporal Blur",
         "🎨 EMA Color Grading",
         "📤 Export Studio",
-    ])
+    ], default="📤 Export Studio")
     with tab_overview:
         render_tab_video_overview(result)
     with tab_quality:

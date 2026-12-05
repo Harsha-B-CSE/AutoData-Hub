@@ -26,7 +26,7 @@
 |               SINGLETON HARDWARE ENGINE (modules/image/gpu_manager.py)            |
 |   @st.cache_resource -> get_cached_hardware_context()                             |
 |   - Queries torch.cuda.is_available() & onnxruntime.get_available_providers()     |
-|   - Preloads CUDAExecutionProvider once per lifecycle (prevents WDDM TDR resets)  |
+|   - GPU-first providers; skips ORT DLL preload when torch already mapped CUDA     |
 |   - Bounds CPU threads: max(1, min(os.cpu_count() - 1, 4))                        |
 +------+------------------------+-------------------------+-------------------------+
        |                        |                         |                         |
@@ -105,9 +105,9 @@ AutoData-Hub coordinates PyTorch and ONNX Runtime within the same Python process
 | Conflict / Risk | Root Cause | Mitigation Policy |
 | --- | --- | --- |
 | **Streamlit Rerun Thrashing** | Repeated framework imports, provider discovery, and model initialization delay interactive reruns. | Cache discovery per Python process and reuse ONNX sessions by model and provider. Classical OpenCV work does not require initializing CUDA. Separate server workers do not share a GPU context. |
-| **Windows WDDM TDR Driver Resets** | Repeated main-thread CUDA context allocations and DLL loading can trigger Windows Display Driver Model Timeout Detection & Recovery (TDR) resets. | `torch` is imported prior to `onnxruntime`, `ort.preload_dlls()` executes once inside the cached singleton, and `InferenceSession` objects are reused (`max_entries=2`). |
+| **Windows WDDM TDR Driver Resets** | Repeated main-thread CUDA context allocations and DLL loading can trigger Windows Display Driver Model Timeout Detection & Recovery (TDR) resets. | `torch` is imported prior to `onnxruntime` and its cached singleton initializes CUDA once. When `torch` already reports CUDA, `ort.preload_dlls()` is skipped because torch has mapped its own CUDA/cuDNN DLLs; a second preload can load mismatched versions. Set `AUTODATA_ORT_PRELOAD_DLLS=1` to force it when running a CUDA ORT build beside a CPU-only torch. `InferenceSession` objects are reused (`max_entries=2`). |
 | **CPU Thread Starvation** | PyTorch/ONNX unbounded OpenMP thread pools contend with Uvicorn ASGI workers and WebRTC audio threads. | Enforces $\text{NumThreads} = \max(1, \min(\text{CPU\_Count} - 1, 4))$ across both `torch.set_num_threads` and `ort.SessionOptions`. |
-| **ONNX Provider Fallback Chain** | GPU environments may lack compatible CUDA/cuDNN DLLs or run on CPU-only hosts. | Registers providers sequentially as `["CUDAExecutionProvider", "CPUExecutionProvider"]`, cleanly degrading to `["CPUExecutionProvider"]` or OpenCV/SciPy fallbacks. |
+| **ONNX Provider Fallback Chain** | GPU environments may lack compatible CUDA/cuDNN DLLs or run on CPU-only hosts. | GPU is always first: providers are normalized to `["CUDAExecutionProvider", "CPUExecutionProvider"]` regardless of caller order and cached that way. CPU is the last-resort fallback (or OpenCV/SciPy), and CUDA-enabled `torch` gets `cudnn.benchmark = True`. |
 
 ```python
 # modules/image/gpu_manager.py
@@ -156,6 +156,7 @@ def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwa
 - **Motion vs. Defocus Blur (`temporal_blur.py`)**: Dual-metric classifier combining Laplacian variance $\text{Var}(\nabla^2 I)$ and dense Farneback optical flow magnitude $M_{\text{flow}}$ to distinguish `motion_blur` (low sharpness + high flow) from `defocus_blur` (low sharpness + low flow) and `sharp` frames.
 - **EMA Temporal Color Stabilization (`color_engine_video.py`)**: Smooths chromatic gains across frames via Exponential Moving Average ($\alpha = 0.15$, reset at detected scene cuts) to eliminate frame-to-frame flicker.
 - **Master Orchestrator (`pipeline_video.py`)**: `process_video_pipeline()` returns standardized `@dataclass` contracts (`VideoTransformResult(TransformResult)` and `ModuleResult`).
+- **Playback and downloads**: In **Video Media**, select **Run Video Analysis & Color Pipeline**. In the Video **Export Studio**, **Download Enhanced Media Artifacts** appears directly below the processed player. Download the full `video_processed_1080p.mp4` and, when available, `video_frames_archive.zip` containing the sampled PNGs and their manifest. A successful run replaces the pair in `storage/out/` (or `STORAGE_BASE_DIR/out/`). **Tabular Datasets > 5. Export** is separate: it provides table downloads, audit reports, replay scripts, and run history only.
 
 ### E. Standardized In-Tab UX Guidance (`ui/utils_ux.py`)
 Every single tab across Tabular (5 tabs), Vision (4 tabs), Voice (5 tabs), and Video (4 tabs) mounts `render_tab_guidance_header(title, objective, methodology, deliverable)` via `st.expander` so analysts see the objective, algorithm, and expected deliverable directly inside each workspace tab.

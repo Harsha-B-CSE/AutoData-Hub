@@ -7,6 +7,7 @@ import streamlit as st
 from modules.image.color_engine import COLOR_GRADING_PRESETS
 from modules.image.pipeline_image import GradeSettings, bind_image_buffer
 from ui.tabs_image.common import bgr_to_display
+from ui.theme import badge
 from ui.utils_ux import render_tab_guidance_header
 
 
@@ -27,6 +28,14 @@ def render_tab_color(uploaded_file) -> None:
         st.info("Select a decodable image to configure color grading.")
         return
 
+    restored_active = buffer.restored_bgr is not None
+    base_badge = (
+        badge("🧠 Restored Neural Base (v1)", variant="success")
+        if restored_active
+        else badge("📷 Raw Base (v0)", variant="accent")
+    )
+    st.markdown(base_badge, unsafe_allow_html=True)
+
     current = buffer.grade_settings or GradeSettings()
     sync = st.session_state.pop("image_sync_color_widgets", False)
     for param, value in vars(current).items():
@@ -44,11 +53,22 @@ def render_tab_color(uploaded_file) -> None:
             "max_rgb": "Max-RGB (1.0 / max I_C)",
         }[val],
         key="image_color_wb_method",
+        help=(
+            "**What it does:** Removes warm/cool lighting color casts before grading.\n\n"
+            "- **Gray-World:** Assumes average scene reflectance is neutral gray — best for natural outdoor/indoor photos.\n"
+            "- **Max-RGB:** Stretches brightest specular highlights to pure white — best for dull/underexposed shots.\n"
+            "- **Disabled:** Use when intentional sunset/neon/amber mood lighting should NOT be neutralized."
+        ),
     )
     preset = col_b.selectbox(
         "Color Grading Preset",
         options=list(COLOR_GRADING_PRESETS),
         key="image_color_preset",
+        help=(
+            "**What it does:** Applies curated ASC CDL filmic looks or unlocks manual **Lift / Gamma / Gain / Saturation** sliders (`Custom`).\n\n"
+            "**When to use `Custom`:** Precise exposure/contrast correction or dataset augmentation.\n\n"
+            "**When NOT to use stylized presets:** Medical, forensic, or color-critical product photography."
+        ),
     )
 
     lift = 0.0
@@ -57,10 +77,38 @@ def render_tab_color(uploaded_file) -> None:
     saturation = 1.0
     if preset == "Custom":
         c1, c2, c3, c4 = st.columns(4)
-        lift = c1.slider("Lift (Shadows)", -0.25, 0.25, step=0.01, key="image_color_lift")
-        gamma = c2.slider("Gamma (Midtones)", 0.5, 2.0, step=0.05, key="image_color_gamma")
-        gain = c3.slider("Gain (Highlights)", 0.5, 1.8, step=0.05, key="image_color_gain")
-        saturation = c4.slider("Saturation", 0.0, 2.0, step=0.05, key="image_color_sat")
+        lift = c1.slider(
+            "Lift (Shadows)", -0.25, 0.25, step=0.01, key="image_color_lift",
+            help=(
+                "**What it does:** Shifts black-point and deep shadow brightness.\n\n"
+                "**When to raise (+0.02 to +0.12):** Crushed dark shadows.\n\n"
+                "**When to lower (-0.02 to -0.10):** Washed-out gray blacks (adds punch/contrast)."
+            ),
+        )
+        gamma = c2.slider(
+            "Gamma (Midtones)", 0.5, 2.0, step=0.05, key="image_color_gamma",
+            help=(
+                "**What it does:** Non-linear midtone exposure curve without clipping pure black or pure white.\n\n"
+                "**When to raise (>1.0):** Dark midtones/subjects.\n\n"
+                "**When to lower (<1.0):** Over-bright, flat midtones."
+            ),
+        )
+        gain = c3.slider(
+            "Gain (Highlights)", 0.5, 1.8, step=0.05, key="image_color_gain",
+            help=(
+                "**What it does:** Multiplies upper tonal brightness/highlights.\n\n"
+                "**When to raise (>1.0):** Dim overcast scenes needing pop.\n\n"
+                "**When to lower (<1.0):** Bright skies/skin near clipping (avoid >1.3 on bright highlights)."
+            ),
+        )
+        saturation = c4.slider(
+            "Saturation", 0.0, 2.0, step=0.05, key="image_color_sat",
+            help=(
+                "**What it does:** Scales Rec.709 color vividness (`0.0` = grayscale, `1.0` = neutral).\n\n"
+                "**When to raise (1.1–1.4):** Dull landscapes or washed-out scans.\n\n"
+                "**When to lower (<1.0):** Oversaturated neon lighting or unnatural skin tones."
+            ),
+        )
 
     apply_col, reset_col = st.columns(2)
     apply_clicked = apply_col.button(
@@ -69,7 +117,7 @@ def render_tab_color(uploaded_file) -> None:
         key="image_apply_color",
     )
     reset_clicked = reset_col.button(
-        "Reset Color Grade",
+        "↺ Reset Color Balance to Neutral",
         width="stretch",
         key="image_reset_color",
     )

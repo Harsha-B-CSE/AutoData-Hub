@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import streamlit as st
 
+from core.model_registry import ExecutionTier, ModelRegistry
 from core.schema_inference import ExecutionStatus
 from modules.voice.pipeline_voice import enhance_voice
 from ui.tabs_voice.common import cached_device_context, player_wav
@@ -43,6 +44,17 @@ def render_tab_neural_enhancer(
         ),
         deliverable="A/B enhanced 48 kHz speech waveform ready for Smart Tuner or Export.",
     )
+    registry_tier = ModelRegistry.resolve_tier("deepfilternet3")
+    mpsenet_tier = ModelRegistry.resolve_tier("mp_senet")
+    if registry_tier == ExecutionTier.SOTA_NEURAL and mpsenet_tier == ExecutionTier.SOTA_NEURAL:
+        st.success("⚡ Active Engine: **SOTA Neural Pipeline (DeepFilterNet3 ONNX + MP-SENet PyTorch)**")
+    elif registry_tier == ExecutionTier.SOTA_NEURAL:
+        st.success("⚡ Active Engine: **SOTA Neural Pipeline (DeepFilterNet3 ONNX)**")
+    else:
+        st.info(
+            "ℹ️ Active Engine: **Tier-1 Classical Fallback (STFT Spectral Gating)** — "
+            "Pre-fetch weights via `python utils/setup_models.py --voice` for SOTA Neural mode."
+        )
     control_a, control_b, control_c = st.columns([1.6, 1, 1])
     with control_a:
         processing_label = st.radio(
@@ -51,6 +63,11 @@ def render_tab_neural_enhancer(
             horizontal=False,
             key="voice_processing_mode",
             on_change=_invalidate_enhanced_output,
+            help=(
+                "**What it does:** Chooses between classical STFT spectral gating (**Tier-1**) and neural speech restoration (**Tier-2: DeepFilterNet3 + MP-SENet**).\n\n"
+                "**When to use Tier-2:** Noisy backgrounds, traffic/fan hum, room echo, or low-bandwidth 16 kHz voice upscaling to 48 kHz.\n\n"
+                "**When to use Tier-1:** Clean studio speech needing only mild stationary background hiss removal at lowest latency."
+            ),
         )
     with control_b:
         attenuation_db = st.slider(
@@ -61,6 +78,11 @@ def render_tab_neural_enhancer(
             step=1,
             key="voice_attenuation_db",
             on_change=_invalidate_enhanced_output,
+            help=(
+                "**What it does:** Controls how aggressively background noise is suppressed (in dB).\n\n"
+                "**When to raise (20–30 dB):** Loud street noise, fans, AC hum, or noisy cafés.\n\n"
+                "**When to lower (6–15 dB) or use 0:** Already quiet recordings or soft-spoken voices where >22 dB can sound hollow/robotic."
+            ),
         )
     with control_c:
         boost_db = st.slider(
@@ -71,11 +93,16 @@ def render_tab_neural_enhancer(
             step=0.5,
             key="voice_boost_db",
             on_change=_invalidate_enhanced_output,
+            help=(
+                "**What it does:** Post-denoise makeup gain + EBU R128 loudness normalization, protected by a `-0.5 dBFS` true-peak limiter.\n\n"
+                "**When to raise (4–9 dB):** Quiet distant-mic recordings.\n\n"
+                "**When to lower (0–3 dB):** Already loud broadcast mics (excess gain pushes into the limiter and sounds compressed)."
+            ),
         )
         st.success("True-Peak Limiter: -0.5 dBFS")
     st.caption(
-        "Tier-2 loads local end-to-end waveform ONNX/TorchScript exports. "
-        "Raw training checkpoints or feature/state graphs are rejected and audited as fallbacks."
+        "Tier-2 runs DeepFilterNet3 ONNX denoising and MP-SENet neural speech enhancement with 48 kHz output; "
+        "missing weights fall back cleanly to audited DSP."
     )
 
     if st.button(
