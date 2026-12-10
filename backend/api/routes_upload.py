@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.db.session import get_db
 from backend.db.models import Dataset
+from backend.core.auth import TenantContext, require_auth
 from backend.services.storage_service import StorageService
 from backend.core.security import resolve_path_within, safe_extract_zip_member
 from backend.engines.tabular import load_tabular_file, TabularProfiler
@@ -18,16 +19,18 @@ router = APIRouter(prefix="/api/v1", tags=["Ingestion & Upload"])
 @router.post("/upload")
 async def upload_dataset(
     file: UploadFile = File(...),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
     Receives multipart file upload, verifies magic bytes, enforces read-only storage isolation,
-    creates Dataset metadata record, and returns classification.
+    creates Dataset metadata record scoped to the authenticated tenant, and returns classification.
     """
     dataset_id, storage_path, file_size, sha256_hash, file_type = await StorageService.save_raw_upload(file)
 
     ds = Dataset(
         id=dataset_id,
+        tenant_id=auth.tenant_id,
         original_filename=file.filename or "unknown.dat",
         file_type=file_type,
         file_size_bytes=file_size,
@@ -40,6 +43,7 @@ async def upload_dataset(
 
     return {
         "dataset_id": ds.id,
+        "tenant_id": ds.tenant_id,
         "filename": ds.original_filename,
         "type": ds.file_type,
         "size": ds.file_size_bytes,
@@ -49,13 +53,21 @@ async def upload_dataset(
 
 @router.get("/datasets")
 def list_datasets(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
-    datasets = db.query(Dataset).order_by(Dataset.created_at.desc()).limit(limit).all()
+    datasets = (
+        db.query(Dataset)
+        .filter(Dataset.tenant_id == auth.tenant_id)
+        .order_by(Dataset.created_at.desc())
+        .limit(limit)
+        .all()
+    )
     return [
         {
             "id": d.id,
+            "tenant_id": d.tenant_id,
             "filename": d.original_filename,
             "file_type": d.file_type,
             "file_size_bytes": d.file_size_bytes,
@@ -68,13 +80,19 @@ def list_datasets(
 @router.get("/datasets/{dataset_id}")
 def get_dataset(
     dataset_id: str,
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
-    ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    ds = (
+        db.query(Dataset)
+        .filter(Dataset.id == dataset_id, Dataset.tenant_id == auth.tenant_id)
+        .first()
+    )
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found")
     return {
         "id": ds.id,
+        "tenant_id": ds.tenant_id,
         "filename": ds.original_filename,
         "file_type": ds.file_type,
         "file_size_bytes": ds.file_size_bytes,
@@ -87,12 +105,17 @@ def preview_dataset(
     dataset_id: str,
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=500),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
     Returns virtualized tabular rows or image asset gallery with profiling metrics.
     """
-    ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    ds = (
+        db.query(Dataset)
+        .filter(Dataset.id == dataset_id, Dataset.tenant_id == auth.tenant_id)
+        .first()
+    )
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found")
 
@@ -171,12 +194,17 @@ def preview_dataset(
 def get_raw_dataset_image(
     dataset_id: str,
     image_name: str,
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
     Streams a raw image from single upload or extracted zip for preview.
     """
-    ds = db.query(Dataset).filter(Dataset.id == dataset_id).first()
+    ds = (
+        db.query(Dataset)
+        .filter(Dataset.id == dataset_id, Dataset.tenant_id == auth.tenant_id)
+        .first()
+    )
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset not found")
 

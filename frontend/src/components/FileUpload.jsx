@@ -1,8 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { UploadCloud, FileSpreadsheet, Image as ImageIcon, AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
-import { api } from '../services/api';
 
-export default function FileUpload({ onUploadSuccess }) {
+export default function FileUpload({ api, onUploadSuccess }) {
   const [isDragging, setIsDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);

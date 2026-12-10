@@ -7,7 +7,8 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from backend.db.session import get_db
-from backend.db.models import ProcessingJob, Dataset
+from backend.api.job_access import require_job
+from backend.core.auth import TenantContext, require_auth
 from backend.services.export_service import ExportService
 from backend.config import settings
 
@@ -18,6 +19,7 @@ def download_single_processed_image(
     job_id: str,
     format: str = Query("png", pattern="^(png|jpg|jpeg)$"),
     image_name: Optional[str] = Query(None),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
@@ -25,21 +27,21 @@ def download_single_processed_image(
     Ensures downloaded raster identically matches the displayed processed preview.
     Restricted strictly to visual datasets.
     """
-    job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job, ds = require_job(db, auth.tenant_id, job_id)
+    return _download_image(job, ds, format, image_name)
 
+
+def _download_image(job, ds, format: str, image_name: Optional[str]):
     if job.status != "COMPLETED":
         raise HTTPException(status_code=400, detail=f"Cannot export image from job in state '{job.status}'")
 
-    ds = db.query(Dataset).filter(Dataset.id == job.dataset_id).first()
-    if not ds or ds.file_type != "vision":
+    if ds.file_type != "vision":
         raise HTTPException(
             status_code=400,
             detail="Image downloads are only available for visual datasets (not tabular datasets)"
         )
 
-    proc_img_dir = settings.PROCESSED_STORAGE_DIR / job_id / "processed_images"
+    proc_img_dir = settings.PROCESSED_STORAGE_DIR / job.id / "processed_images"
     if not proc_img_dir.exists():
         raise HTTPException(status_code=404, detail="No processed images directory found for this job")
 
@@ -96,6 +98,7 @@ def export_job_artifacts(
     job_id: str,
     format: str = Query("csv", pattern="^(csv|xlsx|zip|pdf|json|png|jpg|jpeg)$"),
     image_name: Optional[str] = Query(None),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
@@ -104,15 +107,12 @@ def export_job_artifacts(
     - Vision datasets: PNG, JPG/JPEG, ZIP, PDF, JSON
     Enforces strict dataset-specific validation.
     """
-    job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
+    job, ds = require_job(db, auth.tenant_id, job_id)
 
     if job.status != "COMPLETED":
         raise HTTPException(status_code=400, detail=f"Cannot export job in state '{job.status}'")
 
-    ds = db.query(Dataset).filter(Dataset.id == job.dataset_id).first()
-    dataset_type = ds.file_type if ds else "tabular"
+    dataset_type = ds.file_type
 
     # Enforce strict dataset-type export constraints
     if dataset_type == "tabular":
@@ -129,12 +129,12 @@ def export_job_artifacts(
             )
 
     if format in ("png", "jpg", "jpeg"):
-        return download_single_processed_image(job_id=job_id, format=format, image_name=image_name, db=db)
+        return _download_image(job, ds, format, image_name)
 
     proc_dir = settings.PROCESSED_STORAGE_DIR / job_id
 
     if format == "pdf":
-        pdf_bytes = ExportService.generate_pdf_report(job_id)
+        pdf_bytes = ExportService.generate_pdf_report(job_id, tenant_id=auth.tenant_id)
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",

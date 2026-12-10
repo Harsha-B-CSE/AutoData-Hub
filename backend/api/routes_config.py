@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend.db.session import get_db
 from backend.db.models import PipelineConfig
+from backend.core.auth import TenantContext, require_auth
 
 router = APIRouter(prefix="/api/v1/config", tags=["Configuration & Presets"])
 
@@ -195,8 +196,8 @@ class CreatePresetRequest(BaseModel):
     parameters: Dict[str, Any]
 
 @router.get("/presets")
-def get_presets(db: Session = Depends(get_db)):
-    db_presets = db.query(PipelineConfig).order_by(PipelineConfig.created_at.desc()).all()
+def get_presets(auth: TenantContext = Depends(require_auth), db: Session = Depends(get_db)):
+    db_presets = db.query(PipelineConfig).filter_by(tenant_id=auth.tenant_id).order_by(PipelineConfig.created_at.desc()).all()
     user_presets = [
         {
             "id": p.id,
@@ -214,8 +215,9 @@ def get_presets(db: Session = Depends(get_db)):
     }
 
 @router.post("/presets")
-def create_preset(payload: CreatePresetRequest, db: Session = Depends(get_db)):
+def create_preset(payload: CreatePresetRequest, auth: TenantContext = Depends(require_auth), db: Session = Depends(get_db)):
     cfg = PipelineConfig(
+        tenant_id=auth.tenant_id,
         name=payload.name,
         engine_type=payload.engine_type,
         parameters_json=json.dumps(payload.parameters),
@@ -230,13 +232,13 @@ def create_preset(payload: CreatePresetRequest, db: Session = Depends(get_db)):
     }
 
 @router.get("/presets/{config_id}")
-def get_preset_by_id(config_id: str, db: Session = Depends(get_db)):
+def get_preset_by_id(config_id: str, auth: TenantContext = Depends(require_auth), db: Session = Depends(get_db)):
     # Check built-in
     for b in DEFAULT_PRESETS:
         if b["id"] == config_id:
             return b
 
-    cfg = db.query(PipelineConfig).filter(PipelineConfig.id == config_id).first()
+    cfg = db.query(PipelineConfig).filter_by(id=config_id, tenant_id=auth.tenant_id).first()
     if not cfg:
         raise HTTPException(status_code=404, detail="Configuration preset not found")
 

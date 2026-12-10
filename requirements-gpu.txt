@@ -9,3 +9,12 @@ onnxruntime-gpu[cuda,cudnn]==1.31.1
 torch==2.10.0+cu130
 torchvision==0.25.0+cu130
 torchaudio==2.10.0+cu130
+
+# DeepFilterNet3 weight download + runtime (df.enhance.init_df).
+deepfilternet==0.5.1
+
+# Hugging Face Hub client for resumable voice weight downloads.
+huggingface_hub>=0.24.0,<1.0
+
+# Fallback HTTP client for weight downloads when huggingface_hub is unavailable.
+requests>=2.31.0,<3.0

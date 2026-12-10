@@ -12,11 +12,12 @@ import {
   HelpCircle
 } from 'lucide-react';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Legend } from 'recharts';
-import { api } from '../services/api';
+import { DownloadButton } from './ApiAssets';
 
-export default function QualitySummary({ jobId, datasetType = null }) {
+export default function QualitySummary({ api, jobId, datasetType = null }) {
   const [report, setReport] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [recommendations, setRecommendations] = useState([]);
 
   useEffect(() => {
@@ -31,7 +32,7 @@ export default function QualitySummary({ jobId, datasetType = null }) {
       setReport(data);
       setRecommendations(data.recommendations || []);
     } catch (err) {
-      console.error(err);
+      setError(err.message);
     } finally {
       setLoading(false);
     }
@@ -54,7 +55,7 @@ export default function QualitySummary({ jobId, datasetType = null }) {
   if (!report) {
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-500">
-        No quality report found for this execution.
+        {error || 'No quality report found for this execution.'}
       </div>
     );
   }
@@ -361,103 +362,28 @@ export default function QualitySummary({ jobId, datasetType = null }) {
           </span>
         </div>
 
-        {isVision ? (
-          /* Vision Dataset Exports: PNG, JPEG, ZIP, PDF, JSON (Never CSV/XLSX) */
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            <a
-              href={api.getImageDownloadUrl(jobId, 'png')}
-              download
+        <div className={`grid grid-cols-2 gap-3 ${isVision ? 'sm:grid-cols-5' : 'sm:grid-cols-4'}`}>
+          {(isVision ? [
+            ['png', Download, 'text-cyan-400', 'Final Image (PNG)', 'Lossless Master'],
+            ['jpg', Download, 'text-amber-400', 'Final Image (JPEG)', '95% High Quality'],
+            ['zip', Archive, 'text-purple-400', 'Vision Bundle (ZIP)', 'All Processed Images'],
+            ['pdf', FileText, 'text-red-400', 'Audit Report (PDF)', 'Quality & Benchmarks'],
+            ['json', Code, 'text-slate-400', 'Run Manifest (JSON)', 'Reproducibility Data'],
+          ] : [
+            ['csv', FileSpreadsheet, 'text-emerald-400', 'Cleaned CSV', 'Standard RFC-4180'],
+            ['xlsx', FileSpreadsheet, 'text-blue-400', 'Excel Workbook (.xlsx)', 'Formatted Spreadsheet'],
+            ['pdf', FileText, 'text-red-400', 'Audit Report (PDF)', 'Quality & Imputation'],
+            ['json', Code, 'text-purple-400', 'Run Manifest (JSON)', 'Machine-Readable Run'],
+          ]).map(([format, Icon, color, title, description]) => (
+            <DownloadButton key={format} api={api} jobId={jobId} format={format}
               className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
             >
-              <Download className="w-5 h-5 text-cyan-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Final Image (PNG)</span>
-              <span className="text-[10px] text-slate-500">Lossless Master</span>
-            </a>
-
-            <a
-              href={api.getImageDownloadUrl(jobId, 'jpg')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <Download className="w-5 h-5 text-amber-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Final Image (JPEG)</span>
-              <span className="text-[10px] text-slate-500">95% High Quality</span>
-            </a>
-
-            <a
-              href={api.getJobExportUrl(jobId, 'zip')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <Archive className="w-5 h-5 text-purple-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Vision Bundle (ZIP)</span>
-              <span className="text-[10px] text-slate-500">All Processed Images</span>
-            </a>
-
-            <a
-              href={api.getJobExportUrl(jobId, 'pdf')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <FileText className="w-5 h-5 text-red-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Audit Report (PDF)</span>
-              <span className="text-[10px] text-slate-500">Quality & Benchmarks</span>
-            </a>
-
-            <a
-              href={api.getJobExportUrl(jobId, 'json')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <Code className="w-5 h-5 text-slate-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Run Manifest (JSON)</span>
-              <span className="text-[10px] text-slate-500">Reproducibility Data</span>
-            </a>
-          </div>
-        ) : (
-          /* Tabular Dataset Exports: CSV, Excel, PDF, JSON (Never PNG/JPEG/ZIP) */
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <a
-              href={api.getJobExportUrl(jobId, 'csv')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <FileSpreadsheet className="w-5 h-5 text-emerald-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Cleaned CSV</span>
-              <span className="text-[10px] text-slate-500">Standard RFC-4180</span>
-            </a>
-
-            <a
-              href={api.getJobExportUrl(jobId, 'xlsx')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <FileSpreadsheet className="w-5 h-5 text-blue-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Excel Workbook (.xlsx)</span>
-              <span className="text-[10px] text-slate-500">Formatted Spreadsheet</span>
-            </a>
-
-            <a
-              href={api.getJobExportUrl(jobId, 'pdf')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <FileText className="w-5 h-5 text-red-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Audit Report (PDF)</span>
-              <span className="text-[10px] text-slate-500">Quality & Imputation</span>
-            </a>
-
-            <a
-              href={api.getJobExportUrl(jobId, 'json')}
-              download
-              className="flex flex-col items-center justify-center p-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-brand-500/50 hover:bg-slate-850 text-slate-200 transition group text-center"
-            >
-              <Code className="w-5 h-5 text-purple-400 mb-1.5 group-hover:scale-110 transition" />
-              <span className="text-xs font-medium">Run Manifest (JSON)</span>
-              <span className="text-[10px] text-slate-500">Machine-Readable Run</span>
-            </a>
-          </div>
-        )}
+              <Icon className={`w-5 h-5 ${color} mb-1.5 group-hover:scale-110 transition`} />
+              <span className="text-xs font-medium">{title}</span>
+              <span className="text-[10px] text-slate-500">{description}</span>
+            </DownloadButton>
+          ))}
+        </div>
       </div>
     </div>
   );

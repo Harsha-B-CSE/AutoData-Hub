@@ -14,6 +14,7 @@ class Dataset(Base):
     __tablename__ = "datasets"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(64), nullable=False, default="default", index=True)
     original_filename = Column(String(255), nullable=False)
     file_type = Column(String(20), nullable=False)  # 'tabular' or 'vision'
     file_size_bytes = Column(BigInteger, nullable=False)
@@ -27,6 +28,7 @@ class PipelineConfig(Base):
     __tablename__ = "pipeline_configs"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(64), nullable=False, default="default", index=True)
     name = Column(String(100), nullable=False)
     engine_type = Column(String(20), nullable=False)  # 'tabular' or 'vision'
     parameters_json = Column(Text, nullable=False)
@@ -38,6 +40,7 @@ class ProcessingJob(Base):
     __tablename__ = "processing_jobs"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    tenant_id = Column(String(64), nullable=False, default="default", index=True)
     dataset_id = Column(String(36), ForeignKey("datasets.id", ondelete="CASCADE"), nullable=False)
     config_id = Column(String(36), ForeignKey("pipeline_configs.id", ondelete="SET NULL"), nullable=True)
     status = Column(String(20), nullable=False, default="QUEUED", index=True)  # QUEUED, PROCESSING, COMPLETED, FAILED

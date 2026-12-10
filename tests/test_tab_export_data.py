@@ -107,3 +107,42 @@ def test_unavailable_encoder_does_not_hide_other_formats(monkeypatch):
     disabled = {w.proto.label.split()[-1]: w.proto.disabled for w in app.get("download_button")}
     assert disabled == {"CSV": False, "Excel": False, "Parquet": True}
     assert any("Parquet engine unavailable" in w.value for w in app.warning)
+
+
+def test_tab_export_hygiene_lineage_and_sha256_caption(monkeypatch):
+    src = Path(tab_export.__file__).read_text(encoding="utf-8")
+    assert "storage/out" not in src and ".mp4" not in src and ".zip" not in src
+
+    infos = []
+    captions = []
+    monkeypatch.setattr(st, "session_state", {"active_version": None, "dataset_versions": {}})
+    monkeypatch.setattr(st, "info", infos.append)
+    monkeypatch.setattr(st, "caption", captions.append)
+    monkeypatch.setattr(st, "markdown", lambda *a, **k: None)
+    monkeypatch.setattr(st, "divider", lambda: None)
+    monkeypatch.setattr(tab_export, "render_tab_guidance_header", lambda **k: None)
+    monkeypatch.setattr(tab_export, "_render_pdf_report_generator", lambda *a, **k: None)
+    monkeypatch.setattr(tab_export, "_render_pipeline_viewer", lambda *a, **k: None)
+    monkeypatch.setattr(tab_export, "_render_action_queue", lambda *a, **k: None)
+    monkeypatch.setattr(tab_export, "_render_audit_log", lambda *a, **k: None)
+    monkeypatch.setattr(tab_export, "_render_download_buttons", lambda *a, **k: None)
+
+    tab_export.render_export_tab(None)
+    assert any("No non-empty dataset" in msg for msg in infos)
+
+    infos.clear()
+    captions.clear()
+    raw = pd.DataFrame({"x": [1, 2]})
+    imputed = pd.DataFrame({"x": [1, 2]})
+    monkeypatch.setattr(
+        st,
+        "session_state",
+        {
+            "active_version": "v2_imputed",
+            "dataset_versions": {"v0_raw": raw, "v2_imputed": imputed},
+            "pipeline_bytes_cache": b"print('ok')\n",
+        },
+    )
+    tab_export.render_export_tab(None)
+    assert any("v2_imputed" in msg for msg in infos)
+    assert any("v0_raw" in cap and "SHA-256:" in cap for cap in captions)

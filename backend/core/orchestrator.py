@@ -73,6 +73,30 @@ class ProcessingOrchestrator:
                 job.started_at = utc_now()
             db.commit()
 
+    @staticmethod
+    def recover_orphaned_jobs() -> int:
+        """Mark interrupted PROCESSING jobs from an earlier server crash as FAILED."""
+        db = SessionLocal()
+        try:
+            orphaned = (
+                db.query(ProcessingJob)
+                .filter(ProcessingJob.status == "PROCESSING")
+                .all()
+            )
+            now = utc_now()
+            for job in orphaned:
+                job.status = "FAILED"
+                job.current_stage = "Recovered after restart"
+                job.error_message = (
+                    "Job interrupted in PROCESSING state during prior server shutdown or restart."
+                )
+                job.completed_at = now
+            if orphaned:
+                db.commit()
+            return len(orphaned)
+        finally:
+            db.close()
+
     @classmethod
     def run_job(cls, job_id: str):
         """

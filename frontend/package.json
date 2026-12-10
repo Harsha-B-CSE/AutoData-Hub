@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --port 3000 --host 127.0.0.1",
     "build": "vite build",
+    "test": "vitest run",
     "preview": "vite preview --port 3000"
   },
   "dependencies": {
@@ -18,10 +19,14 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
     "@vitejs/plugin-react": "^6.3.0",
     "autoprefixer": "^10.4.19",
+    "jsdom": "^29.1.1",
     "postcss": "^8.4.38",
     "tailwindcss": "^3.4.3",
-    "vite": "^8.3.8"
+    "vite": "^8.3.8",
+    "vitest": "^5.1.2"
   }
 }

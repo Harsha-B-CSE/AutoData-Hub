@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
+import subprocess
+import sys
 import streamlit as st
 
 from core.model_registry import ExecutionTier, ModelRegistry
@@ -51,10 +53,31 @@ def render_tab_neural_enhancer(
     elif registry_tier == ExecutionTier.SOTA_NEURAL:
         st.success("⚡ Active Engine: **SOTA Neural Pipeline (DeepFilterNet3 ONNX)**")
     else:
-        st.info(
-            "ℹ️ Active Engine: **Tier-1 Classical Fallback (STFT Spectral Gating)** — "
-            "Pre-fetch weights via `python utils/setup_models.py --voice` for SOTA Neural mode."
-        )
+        info_col, button_col = st.columns([3, 1])
+        with info_col:
+            st.info(
+                "ℹ️ Active Engine: **Tier-1 Classical Fallback (STFT Spectral Gating)** — "
+                "Pre-fetch weights via `python utils/setup_models.py --voice` for SOTA Neural mode."
+            )
+        with button_col:
+            if st.button(
+                "⬇ Download Voice Weights",
+                help="Runs `python -m utils.setup_voice_models` to fetch DeepFilterNet3 + MP-SENet.",
+                key="voice_download_weights",
+                width="stretch",
+            ):
+                with st.spinner("Downloading voice weights..."):
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "utils.setup_voice_models"],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                if proc.returncode == 0:
+                    st.success("Weights downloaded. Rerun to activate SOTA Neural mode.")
+                    st.rerun()
+                else:
+                    st.error(f"Download failed: {proc.stderr[-500:] if proc.stderr else proc.stdout[-500:]}")
     control_a, control_b, control_c = st.columns([1.6, 1, 1])
     with control_a:
         processing_label = st.radio(

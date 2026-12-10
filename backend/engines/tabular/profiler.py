@@ -1,56 +1,41 @@
-import csv
-import io
-import math
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
+import math
 import pandas as pd
 import numpy as np
 from scipy import stats
+
+from core.ingestion_engine import (
+    detect_delimiter,
+    detect_encoding,
+    ingest_dataset,
+)
+from modules.health_audit.auditor import DataHealthAuditor
 from backend.engines.tabular.encoder import is_identifier_or_name_column
 
+_TABULAR_EXTENSIONS = {".csv", ".tsv", ".txt", ".xlsx", ".xls", ".parquet", ".feather", ".json", ".jsonl"}
+
+
 def detect_delimiter_and_encoding(file_path: Path) -> Tuple[str, str]:
-    """
-    Detects delimiter (comma, semicolon, tab, pipe) and encoding for text-based tables.
-    """
-    encodings = ["utf-8", "latin-1", "cp1252"]
-    sample_bytes = b""
-    detected_encoding = "utf-8"
+    """Delegate delimiter and encoding detection to ``core.ingestion_engine``."""
+    resolved = Path(file_path)
+    encoding = detect_encoding(resolved)
+    delimiter = detect_delimiter(resolved, encoding=encoding)
+    return delimiter, encoding
 
-    for enc in encodings:
-        try:
-            with open(file_path, "rb") as f:
-                sample_bytes = f.read(16384)
-            sample_bytes.decode(enc)
-            detected_encoding = enc
-            break
-        except UnicodeDecodeError:
-            continue
-
-    sample_text = sample_bytes.decode(detected_encoding, errors="replace")
-    try:
-        dialect = csv.Sniffer().sniff(sample_text, delimiters=",\t;|")
-        delimiter = dialect.delimiter
-    except Exception:
-        # Fallback heuristic
-        counts = {d: sample_text.count(d) for d in [",", "\t", ";", "|"]}
-        delimiter = max(counts, key=counts.get) if max(counts.values()) > 0 else ","
-
-    return delimiter, detected_encoding
 
 def load_tabular_file(file_path: Path, sheet_name: Optional[str] = None) -> pd.DataFrame:
-    """
-    Loads CSV, TSV, XLS, or XLSX file into a pandas DataFrame.
-    """
-    ext = file_path.suffix.lower()
-    if ext in [".csv", ".tsv"]:
-        delimiter, encoding = detect_delimiter_and_encoding(file_path)
-        return pd.read_csv(file_path, delimiter=delimiter, encoding=encoding, low_memory=False)
-    elif ext in [".xlsx", ".xls"]:
-        engine = "openpyxl" if ext == ".xlsx" else None
-        target_sheet = sheet_name if sheet_name else 0
-        return pd.read_excel(file_path, sheet_name=target_sheet, engine=engine)
-    else:
+    """Delegate file loading (CSV, TSV, XLS, XLSX, Parquet, JSON) to ``core.ingestion_engine``."""
+    resolved = Path(file_path)
+    ext = resolved.suffix.lower()
+    if ext not in _TABULAR_EXTENSIONS:
         raise ValueError(f"Unsupported tabular extension: {ext}")
+    return ingest_dataset(
+        resolved,
+        sheet_name=sheet_name if sheet_name is not None else 0,
+        sanitize=False,
+        parse_dates=False,
+    )
 
 class TabularProfiler:
     @staticmethod
@@ -142,6 +127,7 @@ class TabularProfiler:
             str(c) for c in df.columns if is_identifier_or_name_column(str(c), df[c])
         ]
 
+        audit_res = DataHealthAuditor().audit(df)
         return {
             "total_rows": total_rows,
             "total_cols": total_cols,
@@ -153,4 +139,5 @@ class TabularProfiler:
             "numeric_columns": [str(c) for c in numeric_cols],
             "categorical_columns": categorical_cols,
             "identifier_columns": identifier_cols,
+            "health_audit_score": audit_res.metrics.get("quality_score"),
         }

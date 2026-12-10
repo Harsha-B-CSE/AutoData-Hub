@@ -9,11 +9,8 @@ import {
   CheckCircle2,
   FileSpreadsheet,
   Image as ImageIcon,
-  Cpu,
-  RefreshCw,
-  HardDrive
+  RefreshCw
 } from 'lucide-react';
-import { api } from '../services/api';
 import FileUpload from './FileUpload';
 import TabularGrid from './TabularGrid';
 import ImageViewer from './ImageViewer';
@@ -21,31 +18,30 @@ import ConfigPanel from './ConfigPanel';
 import ProgressTracker from './ProgressTracker';
 import DiffViewer from './DiffViewer';
 import QualitySummary from './QualitySummary';
-import ThreeHeroCanvas from './ThreeHeroCanvas';
 
-export default function Dashboard() {
+export default function Dashboard({ api, initialDatasets }) {
   const [activeTab, setActiveTab] = useState('upload'); // 'upload' | 'preview' | 'config' | 'tracker' | 'diff' | 'quality' | 'history'
-  const [datasets, setDatasets] = useState([]);
+  const [datasets, setDatasets] = useState(initialDatasets);
   const [selectedDataset, setSelectedDataset] = useState(null);
   const [previewData, setPreviewData] = useState(null);
   const [previewPage, setPreviewPage] = useState(1);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [currentJobId, setCurrentJobId] = useState(null);
+  const [currentJob, setCurrentJob] = useState(null);
+  const currentJobId = currentJob?.job_id;
   const [jobs, setJobs] = useState([]);
-  const [health, setHealth] = useState(null);
+  const [error, setError] = useState('');
 
   useEffect(() => {
-    loadInitialData();
-  }, []);
+    loadInitialData(initialDatasets);
+  }, [api, initialDatasets]);
 
-  const loadInitialData = async () => {
+  const loadInitialData = async (knownDatasets) => {
+    setError('');
     try {
-      const [h, dsList, jList] = await Promise.all([
-        api.getHealth().catch(() => null),
-        api.listDatasets().catch(() => []),
-        api.listJobs().catch(() => []),
+      const [dsList, jList] = await Promise.all([
+        knownDatasets ?? api.listDatasets(),
+        api.listJobs(),
       ]);
-      setHealth(h);
       setDatasets(dsList);
       setJobs(jList);
 
@@ -53,7 +49,7 @@ export default function Dashboard() {
         selectDataset(dsList[0]);
       }
     } catch (err) {
-      console.error(err);
+      setError(err.message);
     }
   };
 
@@ -65,7 +61,7 @@ export default function Dashboard() {
       setPreviewData(pData);
       setPreviewPage(targetPage);
     } catch (err) {
-      console.error(err);
+      setError(err.message);
     } finally {
       setPreviewLoading(false);
     }
@@ -86,7 +82,7 @@ export default function Dashboard() {
   };
 
   const handleJobDispatched = (jobId) => {
-    setCurrentJobId(jobId);
+    setCurrentJob({ job_id: jobId, dataset_id: selectedDataset.id, file_type: selectedDataset.file_type });
     setActiveTab('tracker');
     api.listJobs().then(setJobs).catch(() => {});
   };
@@ -96,7 +92,7 @@ export default function Dashboard() {
   };
 
   const handleSelectJobFromHistory = (job) => {
-    setCurrentJobId(job.job_id);
+    setCurrentJob(job);
     if (job.status === 'COMPLETED') {
       setActiveTab('quality');
     } else {
@@ -105,48 +101,8 @@ export default function Dashboard() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
-      {/* Top Navbar */}
-      <header className="relative border-b border-slate-800/80 bg-slate-900/80 backdrop-blur sticky top-0 z-30 px-4 sm:px-8 py-3.5 flex items-center justify-between overflow-hidden">
-        <ThreeHeroCanvas />
-        <div className="relative z-10 flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-brand-600 to-emerald-400 flex items-center justify-center text-white shadow-lg shadow-brand-500/20 font-bold text-lg">
-            A
-          </div>
-          <div>
-            <h1 className="text-base sm:text-lg font-bold tracking-tight text-white flex items-center gap-2">
-              AUTODATA-HUB
-              <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded-full bg-brand-500/10 text-brand-400 border border-brand-500/20">
-                Core v1.0
-              </span>
-            </h1>
-            <p className="text-[11px] text-slate-400">
-              Dual-Engine Dataset Preprocessing & Performance Optimization Platform
-            </p>
-          </div>
-        </div>
-
-        {/* System Health / Hardware Status */}
-        <div className="relative z-10 hidden md:flex items-center gap-4 text-xs">
-          {health && (
-            <div className="flex items-center gap-2 bg-slate-950/80 backdrop-blur px-3 py-1.5 rounded-lg border border-slate-800 text-slate-300">
-              <Cpu className="w-3.5 h-3.5 text-brand-500" />
-              <span>
-                Workers: <strong className="text-white">{health.worker_cores_allocated}</strong>
-              </span>
-              <span className="text-slate-600">•</span>
-              <span>Max Upload: {health.max_upload_mb} MB</span>
-            </div>
-          )}
-          <div className="flex items-center gap-1.5 text-emerald-400 font-medium">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>Ready</span>
-          </div>
-        </div>
-      </header>
-
-      {/* Main Layout Container */}
-      <div className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+        {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
         {/* Dataset Quick Switcher / Status Bar */}
         {selectedDataset && (
           <div className="bg-slate-900/60 p-3.5 rounded-xl border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -211,7 +167,7 @@ export default function Dashboard() {
         {/* Tab 1: Ingestion & Upload */}
         {activeTab === 'upload' && (
           <div className="space-y-6">
-            <FileUpload onUploadSuccess={handleUploadSuccess} />
+            <FileUpload api={api} onUploadSuccess={handleUploadSuccess} />
 
             {/* Existing Datasets List */}
             {datasets.length > 0 && (
@@ -221,7 +177,7 @@ export default function Dashboard() {
                     Previously Ingested Isolated Datasets ({datasets.length})
                   </h3>
                   <button
-                    onClick={loadInitialData}
+                    onClick={() => loadInitialData()}
                     className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
                     title="Refresh List"
                   >
@@ -276,7 +232,7 @@ export default function Dashboard() {
                 onPageChange={(p) => selectDataset(selectedDataset, p)}
               />
             ) : (
-              <ImageViewer datasetId={selectedDataset.id} previewData={previewData} />
+              <ImageViewer api={api} datasetId={selectedDataset.id} previewData={previewData} />
             )}
           </div>
         )}
@@ -284,6 +240,7 @@ export default function Dashboard() {
         {/* Tab 3: Configuration Panel */}
         {activeTab === 'config' && selectedDataset && (
           <ConfigPanel
+            api={api}
             engineType={selectedDataset.file_type}
             datasetId={selectedDataset.id}
             previewData={previewData}
@@ -293,17 +250,17 @@ export default function Dashboard() {
 
         {/* Tab 4: Progress Tracker */}
         {activeTab === 'tracker' && currentJobId && (
-          <ProgressTracker jobId={currentJobId} onJobCompleted={handleJobCompleted} />
+          <ProgressTracker api={api} jobId={currentJobId} onJobCompleted={handleJobCompleted} />
         )}
 
         {/* Tab 5: Before / After Diff */}
         {activeTab === 'diff' && currentJobId && (
-          <DiffViewer jobId={currentJobId} />
+          <DiffViewer api={api} jobId={currentJobId} datasetId={currentJob.dataset_id} />
         )}
 
         {/* Tab 6: Quality Report & Exports */}
         {activeTab === 'quality' && currentJobId && (
-          <QualitySummary jobId={currentJobId} datasetType={selectedDataset?.file_type} />
+          <QualitySummary api={api} jobId={currentJobId} datasetType={currentJob.file_type} />
         )}
 
         {/* Tab 7: Historical Jobs Catalog */}
@@ -314,7 +271,7 @@ export default function Dashboard() {
                 Historical Execution Audit Log ({jobs.length})
               </h3>
               <button
-                onClick={loadInitialData}
+                onClick={() => loadInitialData()}
                 className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs"
                 title="Refresh List"
               >
@@ -379,7 +336,6 @@ export default function Dashboard() {
             </div>
           </div>
         )}
-      </div>
-    </div>
+      </main>
   );
 }

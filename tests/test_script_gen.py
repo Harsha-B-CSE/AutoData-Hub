@@ -166,3 +166,78 @@ print("Test 9 PASS: Empty action list produces valid minimal script")
 
 print()
 print("=== ALL 9 TESTS PASSED === Module 5 Script Generator & AST Sandbox validated.")
+
+
+# Only run scripts generated here from fixed, trusted actions and temporary files.
+import json
+import runpy
+import struct
+import pytest
+
+
+@pytest.mark.parametrize(("ext", "out_ext"), [
+    ("csv", "csv"), ("tsv", "tsv"), ("txt", "xlsx"), ("xlsx", "parquet"),
+    ("parquet", "feather"), ("feather", "json"), ("json", "jsonl"), ("ndjson", "csv"),
+])
+def test_replay_runs_in_step_order_across_file_formats(tmp_path, ext, out_ext):
+    source = tmp_path / f"O'Brien.{ext.upper()}"
+    destination = tmp_path / f"result.{out_ext}"
+    frame = pd.DataFrame({"value": [2, 5], "label": ["café", "two"]})
+    options = {}
+    if ext in ("csv", "tsv", "txt"):
+        sep = {"csv": ";", "tsv": "\t", "txt": "|"}[ext]
+        frame.to_csv(source, sep=sep, encoding="cp1252", index=False)
+        options = {"encoding": "cp1252", "delimiter": sep}
+    elif ext == "xlsx":
+        with pd.ExcelWriter(source, engine="openpyxl") as writer:
+            frame.iloc[:0].to_excel(writer, sheet_name="Cover", index=False)
+            frame.to_excel(writer, sheet_name="Data", index=False)
+        options = {"sheet_name": "Data"}
+    elif ext == "feather":
+        frame.to_feather(source)
+    elif ext == "parquet":
+        frame.to_parquet(source)
+    else:
+        rows = [{"reading": {"value": v}, "label": label} for v, label in frame.itertuples(index=False)]
+        source.write_text(json.dumps({"records": rows}) if ext == "json" else "\n".join(map(json.dumps, rows)), encoding="utf-8")
+    key = "reading.value" if ext in ("json", "ndjson") else "value"
+    steps = [
+        TransformationAction(3, "review", "finish", [], code_snippet="df['result'] = df['result'] + 1"),
+        TransformationAction(1, "review", "start", [], code_snippet=f"df['result'] = df[{key!r}]"),
+        TransformationAction(2, "scale", "double", [], code_snippet="df['result'] = df['result'] * 2"),
+    ]
+    script = export_pipeline_script(steps, input_csv_path=str(source), output_csv_path=str(destination),
+                                    output_dir=tmp_path, **options)
+    runpy.run_path(script.filepath)
+    if out_ext in ("csv", "tsv"):
+        result = pd.read_csv(destination, sep="," if out_ext == "csv" else "\t")
+    elif out_ext in ("json", "jsonl"):
+        result = pd.read_json(destination, lines=out_ext == "jsonl")
+    else:
+        result = {"xlsx": pd.read_excel, "parquet": pd.read_parquet, "feather": pd.read_feather}[out_ext](destination)
+    assert result["result"].tolist() == [5, 11]
+    assert result["label"].tolist() == ["café", "two"]
+
+
+def test_replay_reads_real_binary_xls(tmp_path):
+    def record(kind, payload):
+        return struct.pack("<HH", kind, len(payload)) + payload
+
+    # A minimal BIFF2 worksheet, not an XLSX file with its suffix changed.
+    src = tmp_path / "legacy.xls"
+    src.write_bytes(record(9, struct.pack("<HH", 2, 0x10))
+                    + record(4, struct.pack("<HH3xB", 0, 0, 5) + b"value")
+                    + record(3, struct.pack("<HH3xd", 1, 0, 7.0)) + record(10, b""))
+    dest = tmp_path / "out.csv"
+    script = export_pipeline_script([], input_csv_path=str(src), output_csv_path=str(dest), output_dir=tmp_path)
+    runpy.run_path(script.filepath)
+    assert pd.read_csv(dest).to_dict("list") == {"value": [7]}
+
+
+@pytest.mark.parametrize(("input_path", "output_path"), [
+    ("unknown.bin", "out.csv"), ("input.csv", "out.bin"),
+    ("input.csv", "input.csv"), ("https://example.invalid/input.csv", "out.csv"),
+])
+def test_replay_refuses_unsupported_or_ambiguous_files(input_path, output_path):
+    with pytest.raises(ValueError):
+        PipelineScriptGenerator().generate([], input_csv_path=input_path, output_csv_path=output_path)

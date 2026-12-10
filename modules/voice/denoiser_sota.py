@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from functools import lru_cache
 import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 from typing import Any, Dict
 
@@ -13,6 +15,7 @@ import numpy as np
 from scipy.ndimage import uniform_filter
 from scipy.signal import istft, stft
 
+from core.model_registry import ExecutionTier, ModelRegistry
 from modules.voice.audio_loader import downmix_to_mono, resample_audio
 from modules.voice.device_manager import resolve_execution_device
 
@@ -26,8 +29,15 @@ _MODEL_FILENAMES = (
 )
 
 
+def _is_nonempty_file(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _voice_model_roots() -> tuple[Path, ...]:
-    configured = os.getenv("AUTODATA_VOICE_MODEL_DIR")
+    configured = os.getenv("AUTODATA_VOICE_MODEL_DIR") or os.getenv("AUTODATA_VOICE_MODELS_DIR")
     if configured:
         return (Path(configured).expanduser().resolve(),)
     project_root = Path(__file__).resolve().parents[2]
@@ -48,19 +58,81 @@ def _resolve_model_path(device_ctx: dict[str, Any]) -> Path | None:
         path = Path(str(explicit)).expanduser().resolve()
         if require_onnx and path.suffix.lower() != ".onnx":
             return None
-        return path if path.is_file() else None
-    voice_dir = device_ctx.get("voice_model_dir")
-    roots = (Path(str(voice_dir)).expanduser().resolve(),) if voice_dir else _voice_model_roots()
+        return path if _is_nonempty_file(path) else None
+
+    voice_dir = (
+        device_ctx.get("voice_model_dir")
+        or os.getenv("AUTODATA_VOICE_MODEL_DIR")
+        or os.getenv("AUTODATA_VOICE_MODELS_DIR")
+    )
     filenames = (
         tuple(name for name in _MODEL_FILENAMES if name.endswith(".onnx"))
         if require_onnx
         else _MODEL_FILENAMES
     )
-    for root in roots:
-        match = next((root / name for name in filenames if (root / name).is_file()), None)
+    if voice_dir:
+        root = Path(str(voice_dir)).expanduser().resolve()
+        return next((root / name for name in filenames if _is_nonempty_file(root / name)), None)
+
+    for root in _voice_model_roots():
+        match = next((root / name for name in filenames if _is_nonempty_file(root / name)), None)
         if match is not None:
             return match
+
+    # Dual-path registry lookup (checks storage/models/voice and ~/.cache/deepfilternet)
+    cached = ModelRegistry.resolve_weight_path("deepfilternet3")
+    if cached is not None and _is_nonempty_file(cached):
+        if require_onnx and cached.suffix.lower() != ".onnx":
+            return None
+        return cached
     return None
+
+
+def ensure_voice_weights(auto_download: bool = False) -> Dict[str, Any]:
+    """Check DeepFilterNet3 weight availability; optionally auto-download.
+
+    Returns a dict with ``weights_available``, ``model_path``, and ``status``.
+    When ``auto_download`` is True and weights are missing, attempts to provision
+    via ``python -m utils.setup_voice_models`` (subprocess, non-blocking to the
+    caller's import chain).  Never raises — callers degrade to Tier-1 fallback.
+    """
+    result: Dict[str, Any] = {
+        "weights_available": False,
+        "model_path": None,
+        "status": "weights_missing",
+        "download_command": "python -m utils.setup_voice_models",
+    }
+    try:
+        cached = ModelRegistry.resolve_weight_path("deepfilternet3")
+        if cached is not None and _is_nonempty_file(cached):
+            result["weights_available"] = True
+            result["model_path"] = str(cached)
+            result["status"] = "cached"
+            return result
+    except OSError:
+        pass
+
+    if auto_download:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "utils.setup_voice_models"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except Exception:
+            pass
+        # Re-check after download attempt
+        try:
+            cached = ModelRegistry.resolve_weight_path("deepfilternet3")
+            if cached is not None and _is_nonempty_file(cached):
+                result["weights_available"] = True
+                result["model_path"] = str(cached)
+                result["status"] = "downloaded"
+        except OSError:
+            pass
+
+    return result
 
 
 def get_deepfilternet3_status(device_ctx: dict | None = None) -> Dict[str, Any]:
@@ -113,7 +185,7 @@ def apply_spectral_gating(
         padded=True,
     )
     magnitude = np.abs(spectrum)
-    power = np.square(magnitude, dtype=np.float64)
+    power = np.square(magnitude, dtype=np.float32)
     noise_floor = np.quantile(power, 0.20, axis=1, keepdims=True)
     over_subtraction = 1.0 + attenuation_db / 30.0
     clean_power = np.maximum(power - over_subtraction * noise_floor, 0.0)
@@ -424,19 +496,28 @@ def apply_deepfilternet3_sota(
     """
 
     started = time.perf_counter()
-    context: dict[str, Any] = dict(device_ctx or resolve_execution_device())
+    try:
+        context: dict[str, Any] = dict(device_ctx or resolve_execution_device())
+    except Exception:
+        context = {"device": "cpu", "execution_provider": "unavailable"}
     audio = downmix_to_mono(audio_signal)
     model_audio = (
         resample_audio(audio, int(sr), DEEPFILTERNET_SAMPLE_RATE)
         if int(sr) != DEEPFILTERNET_SAMPLE_RATE
         else audio
     )
-    model_path = _resolve_model_path(context)
     fallback_reason = None
     runtime = None
     enhanced_model_audio = None
+    try:
+        model_path = _resolve_model_path(context)
+    except Exception as exc:
+        model_path = None
+        fallback_reason = f"weights_resolution_error:{type(exc).__name__}"
 
-    if model_path is None:
+    if fallback_reason is not None:
+        pass
+    elif model_path is None:
         fallback_reason = (
             "onnx_weights_missing" if context.get("require_onnx") else "weights_missing"
         )
@@ -488,6 +569,11 @@ def apply_deepfilternet3_sota(
         else enhanced_model_audio
     )
     elapsed_ms = (time.perf_counter() - started) * 1_000.0
+    registry_tier = (
+        ExecutionTier.SOTA_NEURAL.value
+        if model_path is not None
+        else ExecutionTier.CLASSICAL_FALLBACK.value
+    )
     result = {
         "audio": enhanced,
         "enhanced_audio": enhanced,
@@ -496,6 +582,7 @@ def apply_deepfilternet3_sota(
         "status": status,
         "tier_requested": "tier2",
         "tier_used": tier_used,
+        "registry_tier": registry_tier,
         "engine_used": (
             "SOTA_Neural_DeepFilterNet3"
             if tier_used == "tier2"
@@ -504,6 +591,7 @@ def apply_deepfilternet3_sota(
         "model": "DeepFilterNet3",
         "model_contract": "end_to_end_waveform_16khz_v1",
         "model_path": str(model_path) if model_path else None,
+        "weights_available": model_path is not None,
         "runtime": runtime,
         "execution_provider": context.get("execution_provider", "unavailable"),
         "device": context.get("device", "cpu"),

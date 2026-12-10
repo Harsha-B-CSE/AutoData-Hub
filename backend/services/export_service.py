@@ -13,18 +13,19 @@ from backend.db.models import ProcessingJob, Dataset, QualityReport, BenchmarkLo
 
 class ExportService:
     @staticmethod
-    def generate_pdf_report(job_id: str) -> bytes:
+    def generate_pdf_report(job_id: str, *, tenant_id: str) -> bytes:
         """
         Builds a publication-ready PDF summary of the dataset processing job,
         including initial vs final scorecards, metrics, runtime benchmarks, and recommendations.
         """
         db = SessionLocal()
         try:
-            job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-            if not job:
+            row = db.query(ProcessingJob, Dataset).join(Dataset, Dataset.id == ProcessingJob.dataset_id).filter(
+                ProcessingJob.id == job_id, ProcessingJob.tenant_id == tenant_id, Dataset.tenant_id == tenant_id,
+            ).one_or_none()
+            if row is None:
                 raise ValueError(f"Job {job_id} not found.")
-
-            dataset = db.query(Dataset).filter(Dataset.id == job.dataset_id).first()
+            job, dataset = row
             qr = db.query(QualityReport).filter(QualityReport.job_id == job_id).first()
             benchmarks = db.query(BenchmarkLog).filter(BenchmarkLog.job_id == job_id).all()
 

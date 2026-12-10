@@ -62,7 +62,18 @@ def setup_test_database(monkeypatch):
 
 
 @pytest.fixture
-def client(setup_test_database):
-    """Provide a TestClient bound to the active in-memory database."""
-    with TestClient(app) as test_client:
+def db_session(setup_test_database):
+    """Seed or inspect records in the same isolated database as API requests."""
+    with TestingSessionLocal() as db:
+        yield db
+
+
+@pytest.fixture
+def client(setup_test_database, monkeypatch):
+    """Authenticate the default client with test-only, single-tenant credentials."""
+    token = "test-only-default-token"
+    monkeypatch.delenv("AUTODATA_API_TOKENS", raising=False)
+    monkeypatch.setenv("AUTODATA_API_TOKEN", token)
+    monkeypatch.setenv("AUTODATA_DEFAULT_TENANT", "default")
+    with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as test_client:
         yield test_client

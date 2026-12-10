@@ -19,11 +19,12 @@ import {
   ChevronDown,
   ChevronUp
 } from 'lucide-react';
-import { api } from '../services/api';
+import { ApiImage, DownloadButton } from './ApiAssets';
 
-export default function DiffViewer({ jobId }) {
+export default function DiffViewer({ api, jobId, datasetId }) {
   const [diffData, setDiffData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [sliderPos, setSliderPos] = useState(50); // percentage 0-100
   const [selectedImgIdx, setSelectedImgIdx] = useState(0);
   const [viewMode, setViewMode] = useState('slider'); // 'slider' | 'side-by-side'
@@ -55,7 +56,7 @@ export default function DiffViewer({ jobId }) {
       const data = await api.getJobDiff(jobId, 50);
       setDiffData(data);
     } catch (err) {
-      console.error(err);
+      setError(err.message);
     } finally {
       setLoading(false);
     }
@@ -127,18 +128,7 @@ export default function DiffViewer({ jobId }) {
     setPan({ x: 0, y: 0 });
   };
 
-  const handleDownload = () => {
-    if (!diffData || !diffData.comparisons || !diffData.comparisons[selectedImgIdx]) return;
-    const activePair = diffData.comparisons[selectedImgIdx];
-    const url = api.getImageDownloadUrl(jobId, exportFormat, activePair.processed_name);
-
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `${activePair.original_name.replace(/\.[^/.]+$/, '')}_processed.${exportFormat}`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-
+  const handleDownloaded = () => {
     setDownloadSuccess(true);
     setTimeout(() => setDownloadSuccess(false), 2500);
   };
@@ -155,7 +145,7 @@ export default function DiffViewer({ jobId }) {
   if (!diffData) {
     return (
       <div className="bg-slate-900/60 backdrop-blur-md border border-slate-800 rounded-2xl p-12 text-center text-slate-500">
-        No comparative diff data available for this job run.
+        {error || 'No comparative diff data available for this job run.'}
       </div>
     );
   }
@@ -408,8 +398,8 @@ export default function DiffViewer({ jobId }) {
                           transition: isPanning ? 'none' : 'transform 0.08s ease-out',
                         }}
                       >
-                        <img
-                          src={activePair.after_url}
+                        <ApiImage
+                          api={api} jobId={jobId} name={activePair.processed_name}
                           alt="Enhanced Output"
                           className="max-w-full max-h-full object-contain pointer-events-none drop-shadow-2xl"
                           draggable={false}
@@ -425,8 +415,8 @@ export default function DiffViewer({ jobId }) {
                           transition: isPanning ? 'none' : 'transform 0.08s ease-out',
                         }}
                       >
-                        <img
-                          src={activePair.before_url}
+                        <ApiImage
+                          api={api} datasetId={datasetId} name={activePair.original_name}
                           alt="Original Input"
                           className="max-w-full max-h-full object-contain pointer-events-none drop-shadow-2xl"
                           draggable={false}
@@ -466,8 +456,8 @@ export default function DiffViewer({ jobId }) {
                             transition: isPanning ? 'none' : 'transform 0.08s ease-out',
                           }}
                         >
-                          <img
-                            src={activePair.before_url}
+                          <ApiImage
+                            api={api} datasetId={datasetId} name={activePair.original_name}
                             alt="Original Input"
                             className="max-w-[90%] max-h-[90%] object-contain pointer-events-none shadow-xl"
                             draggable={false}
@@ -487,8 +477,8 @@ export default function DiffViewer({ jobId }) {
                             transition: isPanning ? 'none' : 'transform 0.08s ease-out',
                           }}
                         >
-                          <img
-                            src={activePair.after_url}
+                          <ApiImage
+                            api={api} jobId={jobId} name={activePair.processed_name}
                             alt="Enhanced Output"
                             className="max-w-[90%] max-h-[90%] object-contain pointer-events-none shadow-xl"
                             draggable={false}
@@ -678,8 +668,9 @@ export default function DiffViewer({ jobId }) {
                     </div>
 
                     {/* Primary Download Button */}
-                    <button
-                      onClick={handleDownload}
+                    <DownloadButton
+                      api={api} jobId={jobId} format={exportFormat} imageName={activePair.processed_name}
+                      onDownloaded={handleDownloaded}
                       className="flex items-center gap-2 px-5 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 active:scale-95 text-white font-medium text-xs transition shadow-lg shadow-brand-500/25"
                     >
                       {downloadSuccess ? (
@@ -693,17 +684,17 @@ export default function DiffViewer({ jobId }) {
                           <span>Download Image ({exportFormat.toUpperCase()})</span>
                         </>
                       )}
-                    </button>
+                    </DownloadButton>
 
                     {/* Export Full ZIP bundle option */}
-                    <a
-                      href={api.getJobExportUrl(jobId, 'zip')}
+                    <DownloadButton
+                      api={api} jobId={jobId} format="zip"
                       className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium transition border border-slate-700/60"
                       title="Download complete standardized dataset archive"
                     >
                       <FileArchive className="w-3.5 h-3.5 text-slate-400" />
                       <span>All (ZIP)</span>
-                    </a>
+                    </DownloadButton>
                   </div>
                 </div>
               </div>

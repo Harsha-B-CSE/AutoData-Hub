@@ -24,7 +24,7 @@
                                           v
 +-----------------------------------------------------------------------------------+
 |               SINGLETON HARDWARE ENGINE (modules/image/gpu_manager.py)            |
-|   @st.cache_resource -> get_cached_hardware_context()                             |
+|   Process-local LRU -> get_cached_hardware_context()                              |
 |   - Queries torch.cuda.is_available() & onnxruntime.get_available_providers()     |
 |   - GPU-first providers; skips ORT DLL preload when torch already mapped CUDA     |
 |   - Bounds CPU threads: max(1, min(os.cpu_count() - 1, 4))                        |
@@ -71,30 +71,29 @@ AutoData-Hub
 |-- 1. Presentation
 |   |-- Analyst browser -> Streamlit (app.py, ui/)
 |   `-- React dashboard or API client -> FastAPI (backend/main.py)
-|-- 2. Processing: current call paths
-|   |-- Streamlit -> modules/ (health, privacy, imputation, media)
-|   `-- FastAPI job -> ProcessingOrchestrator -> backend/engines/
+|-- 2. Processing: unified call paths
+|   |-- Streamlit -> modules/ & core/ (health, privacy, imputation, anomaly, media)
+|   `-- FastAPI job -> ProcessingOrchestrator -> backend/engines/ (delegates to core/ & modules/)
 `-- 3. Data and storage contracts
-    |-- Workbench -> core/ result dataclasses and versioned datasets
-    `-- API jobs -> SQLite metadata and artifacts under storage/
+    |-- Workbench -> core/ result dataclasses and immutable versioned datasets
+    `-- API jobs -> Tenant-scoped SQLite metadata and artifacts under storage/
 ```
 
-**State ownership.** Workbench modules return dataclasses such as [`ModuleResult` and `TransformResult`](core/schema_inference.py). The [dataset manager](core/dataset_manager.py) defines four storage tiers: in-memory versions, transient files in `tmp/scratch/`, persistent deliverables in `output/`, and an optional SQL sink. FastAPI keeps job status in SQLite; clients retrieve it over HTTP, not from Streamlit session state.
+**State ownership & security.** Workbench modules return dataclasses such as [`ModuleResult` and `TransformResult`](core/schema_inference.py). The [dataset manager](core/dataset_manager.py) enforces strict Tier-2/Tier-3 child path-traversal guards (`_resolve_safe_child`), deep-copied immutable version histories, and SHA-256 deliverable manifests. FastAPI routes enforce constant-time Bearer / `X-API-Key` authentication and `tenant_id` ownership isolation in SQLite (with `/api/v1/health` public and orphaned `PROCESSING` job recovery at startup).
 
-**Preventing code divergence.** For a transform offered through both interfaces, keep the algorithm and its defaults in one function in `modules/`. Let the widget and the route adapt inputs and results, and test both paths with the same fixture and parameters. This is a design rule, not a guarantee of parity today: Streamlit calls [`MissingValueImputer`](modules/imputation/imputer.py), while the [API orchestrator](backend/core/orchestrator.py) calls a separate [`TabularImputer`](backend/engines/tabular/imputer.py).
+**Unified engines.** Both [`backend/engines/image/`](backend/engines/image/__init__.py) (thin delegation shims to `modules/image/`) and [`backend/engines/tabular/`](backend/engines/tabular/__init__.py) (delegating ingestion, string/date normalization, health auditing, and multi-model KNN/MICE/Auto-CV imputation to `core/ingestion_engine.py`, `modules/health_audit/`, and `modules/imputation/`) share the same deterministic processing core as the Streamlit workbench.
 
 ### Engine Consolidation & Current Capability Matrix
 
 | Subsystem | Location | Status | Notes |
 | --- | --- | --- | --- |
-| **Processing Engines** | `modules/`, `backend/engines/` | Implemented | The workbench calls `modules/`; API jobs use separate tabular and image engines in `backend/engines/`. |
-| **Tabular Hygiene Core** | `modules/tabular/`, `modules/health_audit/`, `modules/privacy/`, `modules/imputation/`, `modules/anomaly/` | Implemented | Non-mutating lineage (`v0_raw` → `v3_anomaly`), CleanML $Q$-Score, Luhn PII, MICE/KNN, IF/LOF/OC-SVM |
-| **AST Script Synthesizer** | `modules/tabular/synthesizer.py`, `modules/script_gen/exporter.py` | Full Multi-Modal AST Pipeline Exporter | Generates standalone validated `pipeline.py` scripts and ReportLab `audit_report.pdf` |
-| **Vision Core** | `modules/image/`, `ui/tabs_image/` | Implemented | Classical OpenCV + ONNX Runtime (`NAFNet`, `Restormer`, `Real-ESRGAN`, `SwinIR`, `RealPLKSR`, `DarkIR`) + ASC CDL Color Engine |
-| **Voice & WebRTC Core** | `modules/voice/`, `ui/tabs_voice/` | Implemented | Offline 48 kHz mastering and live PCM denoising/peak limiting with a per-frame DSP budget; network and browser latency are separate |
-| **Video Temporal Core** | `modules/video/`, `ui/tabs_video/` | Implemented | Budgeted `cv2.VideoCapture` decoding, 3D HSV scene cuts, Farneback vs. defocus blur, and EMA ($\alpha=0.15$) color grading |
-| **In-Tab UX Guidance** | `ui/utils_ux.py` | Implemented | Capability guides across 18 primary workspace views and their input/result subtabs |
-| **FastAPI & React Dashboard** | `backend/`, `frontend/` | Implemented (local dev) | REST API on `127.0.0.1:8000` with SQLite metadata and partitioned `storage/` artifacts |
+| **Unified Processing Engines** | `core/`, `modules/`, `backend/engines/` | Implemented & Verified | `backend/engines/image/` delegates to `modules/image/`; `backend/engines/tabular/` delegates ingestion, sanitization, auditing, and imputation to `core/` & `modules/`. |
+| **Tabular Hygiene Core** | `modules/tabular/`, `modules/health_audit/`, `modules/privacy/`, `modules/imputation/`, `modules/anomaly/` | Implemented & Verified | Immutable version lineage (`v0_raw` → `v3_anomaly`), CleanML $Q$-Score, PII-first Luhn detection, MICE/KNN/CV-RMSE, rank-calibrated `V ≥ 2/3` IF/LOF/OC-SVM (`N < 100` univariate IQR fallback) |
+| **AST Script Synthesizer** | `modules/tabular/synthesizer.py`, `modules/script_gen/exporter.py` | Implemented & Verified | Multi-format AST-sandboxed `pipeline.py` replay (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.parquet`, `.feather`, `.json`, `.jsonl`), explicit action handling, ReportLab `audit_report.pdf` |
+| **Vision Core** | `modules/image/`, `ui/tabs_image/` | Implemented & Verified | Classical OpenCV + ONNX Runtime (`NAFNet`, `Restormer`, `Real-ESRGAN`, `SwinIR`, `RealPLKSR`, `DarkIR`) + ASC CDL Color Engine (`ImagePipelineBuffer`, locked pure-Python LRU cache) |
+| **Voice & WebRTC Core** | `modules/voice/`, `ui/tabs_voice/` | Implemented & Verified | Offline 48 kHz mastering, dual-path `ModelRegistry` (`storage/models/` + `~/.cache/`), zero-mean SI-SDR (`_EPSILON=1e-10`), `weights_missing` STFT fallback, WebRTC PCM processing |
+| **Video Temporal Core** | `modules/video/`, `ui/tabs_video/` | Implemented & Verified | Memory-bounded `cv2.VideoCapture` decoding (`224 MiB` ceiling), `sampled_frames / total_frames` partial coverage telemetry, 3D HSV scene cuts, Farneback flow blur, single-pass EMA ($\alpha=0.15$) |
+| **FastAPI Auth & React UI** | `backend/`, `frontend/` | Implemented & Verified | Bearer/`X-API-Key` auth, `tenant_id` isolation, startup job recovery, and Vitest + React Testing Library frontend suite + Vite production build |
 
 ---
 
@@ -111,10 +110,10 @@ AutoData-Hub coordinates PyTorch and ONNX Runtime within the same Python process
 
 ```python
 # modules/image/gpu_manager.py
-@st.cache_resource(show_spinner=False)
-def get_cached_hardware_context() -> Dict[str, Any]:
-    """Cache GPU discovery and CUDA provider loading across Streamlit reruns."""
-    return _probe_vision_execution_context()
+@_bounded_resource_cache(maxsize=1)
+def get_cached_hardware_context() -> Mapping[str, Any]:
+    """Share read-only discovery within this process; no UI runtime required."""
+    return _HardwareSnapshot(_probe_vision_execution_context())
 
 def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwargs):
     """Execute a PyTorch vision forward pass inside FP16 autocast when CUDA is active."""
@@ -132,6 +131,7 @@ def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwa
 - **Missing Value Imputation (`modules/imputation/`)**: Evaluates `auto_cv` RMSE across `KNNImputer`, `IterativeImputer` (MICE BayesianRidge and RandomForest/MissForest-style non-linear regressors), Mean, Median, and Mode, automatically injecting binary `_is_missing` MNAR indicators when missingness exceeds 15% (`v2_imputed`).
 - **Anomaly Ensemble (`modules/anomaly/`)**: Combines **Isolation Forest**, **Local Outlier Factor (LOF)**, and **One-Class SVM** over `RobustScaler`-standardized features with Adaptive 3-Sigma EVT or fixed quantile cutoffs and Winsorization/Pruning mitigation (`v3_anomaly`).
 - **AST Pipeline Synthesizer (`modules/tabular/synthesizer.py`, `modules/script_gen/exporter.py`)**: Compiles immutable `TransformationAction` records into AST-validated standalone `pipeline.py` scripts and SHA-256-verified PDF audit reports.
+- **Tabular replay:** Tab 5 uses the original local file type (delimited text, Excel, Parquet, Feather, JSON or JSON Lines), not a mandatory CSV copy. Delimited uploads retain their detected encoding and separator. Excel defaults to the first worksheet (`xlrd` for binary `.xls`, `openpyxl` for `.xlsx`). Choose the replay output format independently; `cleaned_dataset.csv` remains the default. Run the downloaded script locally with its input file and required pandas engines. Database-backed runs require a local data export; the script does not embed credentials.
 
 ### B. Vision Core (`modules/image/`, `ui/tabs_image/`)
 - **Focus & Sharpness (`sharpness_evaluator.py`)**: Computes spatial Laplacian variance $\text{Var}(\nabla^2 I)$, Sobel Tenengrad gradient energy, and mean luminance with auto-degradation alerts.
@@ -152,6 +152,7 @@ def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwa
 
 ### D. Video Temporal Core (`modules/video/`, `ui/tabs_video/`)
 - **Streamed Keyframe Extraction (`keyframe_extractor.py`)**: Sequential `cv2.VideoCapture` decoding with a per-job working-memory budget (`MAX_MEMORY_BUDGET_BYTES`). Native codec allocations, the Python runtime, and concurrent sessions are not an OS-enforced process memory limit.
+- **Diagnostic coverage:** The UI and JSON manifest distinguish frames analyzed from frames scanned. A strided scan can reach EOF without analyzing every frame. On an early stop, the denominator is labeled as a container estimate or left unknown. The PNG archive covers only sampled frames; the separately published MP4 covers the full movie. Tier-2 processes one intermediate at a time and falls back to classical processing if its estimated host raster workspace cannot fit. Published files too large for the remaining playback or download budget remain on disk.
 - **Scene Cut Detection (`scene_detector.py`)**: L1-normalized 3D HSV color histograms compared via Pearson correlation; flags scene transitions at $d_{\text{corr}}(H_t, H_{t-1}) < 0.65$.
 - **Motion vs. Defocus Blur (`temporal_blur.py`)**: Dual-metric classifier combining Laplacian variance $\text{Var}(\nabla^2 I)$ and dense Farneback optical flow magnitude $M_{\text{flow}}$ to distinguish `motion_blur` (low sharpness + high flow) from `defocus_blur` (low sharpness + low flow) and `sharp` frames.
 - **EMA Temporal Color Stabilization (`color_engine_video.py`)**: Smooths chromatic gains across frames via Exponential Moving Average ($\alpha = 0.15$, reset at detected scene cuts) to eliminate frame-to-frame flicker.
@@ -234,11 +235,73 @@ py -3.12 -m venv .venv-gpu
    ```
    `--models` is an alias for `--model`; either accepts one or more IDs. DarkIR is opt-in. It downloads the authors' checksum-verified [PyTorch checkpoint](https://huggingface.co/Cidaut/DarkIR) (`DarkIR_384.pt`, CC-BY-4.0). It is not an ONNX export: the ONNX restoration path still requires a separately supplied `darkir.onnx` and otherwise uses the OpenCV fallback.
 
+4. **Provision Optional Voice Models (New-Device Setup)**:
+   On a fresh clone, `storage/models/voice/` is empty and the voice engine runs in Tier-1 classical fallback (`weights_missing`). Provision DeepFilterNet3 and MP-SENet weights:
+
+   ```bash
+   # All voice + vision models (recommended for new devices)
+   python -m utils.setup_models --all
+
+   # Voice weights only
+   python -m utils.setup_models --voice
+   python -m utils.setup_voice_models
+
+   # Specific voice model
+   python -m utils.setup_voice_models --model deepfilternet3
+   python -m utils.setup_voice_models --model mp_senet
+
+   # Status check without downloading
+   python -m utils.setup_voice_models --check
+   python -m utils.setup_models --check
+
+   # Re-download even if valid weights exist
+   python -m utils.setup_voice_models --force
+   ```
+
+   DeepFilterNet3 is fetched from a verified HF release mirror and validated as a real ONNX file (magic bytes + >100 KB). MP-SENet (`mp_senet.safetensors`) is downloaded from JacobLinCool/MP-SENet-VB with resumable retries, atomic temp-file + `os.replace`, and safetensors header validation. Failed downloads are cleaned up; no partial or stub weights are ever left on disk. If a third-party URL is unreachable, the voice engine degrades cleanly to Tier-1 STFT spectral gating / harmonic fallback — never a fake SOTA pass.
+
+## 5. Hardware-Aware `.env` Auto-Tuning for Video Budgets
+
+AutoData-Hub computes video memory/upload/keyframe budgets from `.env` values at runtime. On a new device, run the auto-tuner to set hardware-appropriate defaults:
+
+```powershell
+# Preview computed budgets without writing .env
+python -m utils.auto_tune_env --dry-run
+
+# Write computed budgets into .env (preserves existing keys/comments)
+python -m utils.auto_tune_env
+```
+
+The tuner detects system RAM and GPU VRAM, then writes these keys to `.env`:
+- `PREFER_GPU` — `"true"` when CUDA VRAM is detected, otherwise `"false"`
+- `VIDEO_MEMORY_BUDGET_MIB` — working memory budget for video sampling/analysis (clamped [64, 2048])
+- `VIDEO_CUDA_MEMORY_BUDGET_MIB` — optional CUDA workspace ceiling (0 disables CUDA override)
+- `VIDEO_MAX_UPLOAD_MIB` — max compressed upload bytes staged (clamped [64, 1024])
+- `VIDEO_MAX_KEYFRAMES` — max sampled keyframes retained (clamped [60, 480])
+
+Existing `.env` keys (secrets, `STORAGE_BASE_DIR`, DB URLs) are preserved; updates are written atomically via temp-file + `os.replace`. The Video UI shows the active device, configured budget (MiB), and an actionable hint to run the auto-tuner when Tier-2 neural video falls back due to `neural_workspace_exceeds_budget`.
+
 ---
 
 ## 6. FastAPI REST & Real-Time Signaling Reference
 
 Authoritative OpenAPI specification is served live at `http://127.0.0.1:8000/docs` and `/openapi.json`. Live browser audio signaling runs over WebRTC via `streamlit-webrtc` (`WebRtcMode.SENDRECV`) in the Streamlit Voice workspace rather than FastAPI WebSockets.
+
+### Authenticated API usage
+
+`GET /api/v1/health` is public. Uploads, datasets (including raw images), jobs (including polling, processed images and exports), and presets require an API token. Before starting FastAPI, configure **one** of these server environment variables with secrets generated for your deployment:
+
+- `AUTODATA_API_TOKEN`: one token for the `default` tenant. Existing data from before tenant isolation belongs to `default`.
+- `AUTODATA_API_TOKENS`: a JSON object mapping each token to its tenant, for example `{"<first-generated-token>":"default","<second-generated-token>":"research"}`. Give each client only its own token, not the map.
+
+In the React dashboard, enter the token in **API token** and select **Connect**. The token stays in memory in that tab. **Clear token** or reload to disconnect; reconnect with another token to switch tenants. The dashboard sends `Authorization: Bearer <token>` for protected requests, including image previews and downloads. Never put a token in a URL, a `VITE_` variable, a frontend build, or a log. Use HTTPS outside loopback.
+
+For an automated client, supply its token through your secret manager. This PowerShell example reads it from the client process environment without putting the value in command history:
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/health'
+Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/datasets' -Headers @{ Authorization = "Bearer $env:AUTODATA_CLIENT_TOKEN" }
+```
 
 | Protocol / Method | Endpoint / Channel | Purpose |
 | --- | --- | --- |
@@ -266,11 +329,16 @@ Authoritative OpenAPI specification is served live at `http://127.0.0.1:8000/doc
 
 ## 7. Testing & Verification
 
-Run the automated architecture/mathematical baseline audit and the full test suite:
+Run the automated architecture/security verification, full Python test suite, benchmark profiler, and frontend Vitest + Vite production build (automated in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
-```bash
+```powershell
+$env:STORAGE_BASE_DIR = Join-Path $env:TEMP ("autodata-audit-" + [guid]::NewGuid())
+$env:PYTHONDONTWRITEBYTECODE = "1"
 python verify_codebase.py
-python -m pytest tests/ -v
+python -m pytest tests/ -q --tb=short -p no:cacheprovider
+python -m utils.benchmark_profiler
+npm.cmd --prefix .\frontend test
+npm.cmd --prefix .\frontend run build
 ```
 
 ---

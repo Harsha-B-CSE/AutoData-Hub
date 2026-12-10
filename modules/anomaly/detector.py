@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from scipy.stats import rankdata
 from sklearn.ensemble import IsolationForest
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import RobustScaler
@@ -47,6 +48,7 @@ from core.schema_inference import (
 from modules.anomaly.calibrator import (
     _normalize_score_matrix,
     calibrate_ensemble_scores,
+    compute_individual_flags,
 )
 
 
@@ -60,6 +62,7 @@ class AnomalyAlgorithm(str, Enum):
     ISOLATION_FOREST = "isolation_forest"
     LOF = "lof"
     ONE_CLASS_SVM = "one_class_svm"
+    UNIVARIATE_IQR = "univariate_iqr"
     ENSEMBLE = "ensemble"
 
 
@@ -137,18 +140,7 @@ class DetectorScore:
 def _calibrate_scores(raw_scores: np.ndarray, invert: bool = True) -> np.ndarray:
     """
     Calibrates raw detector decision function output to [0, 1] anomaly probability
-    via empirical rank-based quantile mapping.
-
-    Parameters
-    ----------
-    raw_scores : array of shape (n_samples,)
-        Raw decision function or score_samples output (lower = more anomalous).
-    invert : bool
-        If True, invert so that lower raw scores -> higher anomaly probability.
-
-    Returns
-    -------
-    calibrated : array of shape (n_samples,) in [0, 1]
+    via empirical rank-based quantile mapping (scipy.stats.rankdata).
     """
     scores = raw_scores.copy().astype(float)
     if invert:
@@ -158,13 +150,13 @@ def _calibrate_scores(raw_scores: np.ndarray, invert: bool = True) -> np.ndarray
     if not finite_mask.any():
         return np.zeros(len(scores))
 
-    # MinMax scale to [0, 1]
-    s_min = scores[finite_mask].min()
-    s_max = scores[finite_mask].max()
-    if s_max == s_min:
+    finite_min = float(scores[finite_mask].min())
+    clean = np.where(finite_mask, scores, finite_min)
+    if np.ptp(clean) <= 1e-12 or len(clean) <= 1:
         return np.zeros(len(scores))
 
-    calibrated = np.where(finite_mask, (scores - s_min) / (s_max - s_min), 0.0)
+    ranks = rankdata(clean, method="average")
+    calibrated = (ranks - 1.0) / (len(clean) - 1.0)
     return np.clip(calibrated, 0.0, 1.0)
 
 
@@ -310,6 +302,196 @@ class EnsembleAnomalyDetector:
         scaler = RobustScaler()
         X_scaled = scaler.fit_transform(X)
         return X_scaled, numeric_cols
+
+    def _detect_small_sample_iqr(
+        self,
+        result_df: pd.DataFrame,
+        numeric_cols: List[Any],
+        dataset_version: str,
+        start_step_id: int,
+        audit_log: List[str],
+        ts: Any,
+    ) -> Tuple[TransformResult, ModuleResult]:
+        """
+        Deterministic univariate Tukey IQR fallback for small samples (N < 100)
+        where density- and kernel-based learners (IForest/LOF/OC-SVM) underfit.
+        """
+        n_rows = len(result_df)
+        excess_scores = np.zeros(n_rows, dtype=float)
+        flagged = np.zeros(n_rows, dtype=bool)
+        bounds_used: Dict[str, Tuple[float, float]] = {}
+
+        for col in numeric_cols:
+            series = pd.to_numeric(result_df[col], errors="coerce").replace(
+                [np.inf, -np.inf], np.nan
+            )
+            fill_val = series.median()
+            if pd.isna(fill_val):
+                fill_val = 0.0
+            vals = series.fillna(float(fill_val)).to_numpy(dtype=float)
+
+            q1 = float(np.percentile(vals, 25))
+            q3 = float(np.percentile(vals, 75))
+            iqr = q3 - q1
+            if not np.isfinite(iqr) or iqr <= 1e-12:
+                continue
+
+            lower = q1 - 1.5 * iqr
+            upper = q3 + 1.5 * iqr
+            bounds_used[str(col)] = (lower, upper)
+
+            col_flagged = (vals < lower) | (vals > upper)
+            flagged |= col_flagged
+
+            col_excess = np.where(
+                vals < lower,
+                (lower - vals) / iqr,
+                np.where(vals > upper, (vals - upper) / iqr, 0.0),
+            )
+            excess_scores = np.maximum(excess_scores, col_excess)
+
+        ensemble_flags = flagged.astype(int)
+        if np.any(excess_scores > 0):
+            # Empirical rank-based quantile mapping in [0, 1]
+            ranks = rankdata(excess_scores, method="average")
+            ensemble_probs = np.clip((ranks - 1.0) / max(1, n_rows - 1), 0.0, 1.0)
+        else:
+            ensemble_probs = np.zeros(n_rows, dtype=float)
+
+        result_df["anomaly_univariate_iqr"] = np.round(ensemble_probs, 6)
+        result_df["anomaly_flag"] = ensemble_flags
+        result_df["anomaly_score_ensemble"] = np.round(ensemble_probs, 6)
+        result_df["anomaly_vote_count"] = ensemble_flags
+
+        n_anomalies = int(ensemble_flags.sum())
+        anomaly_rate = float(n_anomalies / max(1, n_rows))
+        dynamic_cutoff = (
+            float(np.min(ensemble_probs[ensemble_flags == 1]))
+            if n_anomalies > 0
+            else 1.0
+        )
+
+        msg = (
+            f"Sample size N={n_rows} < 100: used univariate 1.5*IQR fallback "
+            f"instead of IForest/LOF/OC-SVM ({n_anomalies} anomalies flagged)."
+        )
+        audit_log.append(f"[{ts()}] [ANOMALY] {msg}")
+
+        code_snippet = "\n".join([
+            f"_iqr_cols = {repr([str(c) for c in numeric_cols])}",
+            "_excess = np.zeros(len(df), dtype=float)",
+            "_flagged = np.zeros(len(df), dtype=bool)",
+            "for _c in _iqr_cols:",
+            "    if _c not in df.columns:",
+            "        continue",
+            "    _s = pd.to_numeric(df[_c], errors='coerce').replace([np.inf, -np.inf], np.nan)",
+            "    _fill = _s.median()",
+            "    _vals = _s.fillna(0.0 if pd.isna(_fill) else float(_fill)).to_numpy(dtype=float)",
+            "    _q1 = float(np.percentile(_vals, 25))",
+            "    _q3 = float(np.percentile(_vals, 75))",
+            "    _iqr = _q3 - _q1",
+            "    if not np.isfinite(_iqr) or _iqr <= 1e-12:",
+            "        continue",
+            "    _lo = _q1 - 1.5 * _iqr",
+            "    _hi = _q3 + 1.5 * _iqr",
+            "    _flagged |= (_vals < _lo) | (_vals > _hi)",
+            "    _ce = np.where(_vals < _lo, (_lo - _vals) / _iqr, np.where(_vals > _hi, (_vals - _hi) / _iqr, 0.0))",
+            "    _excess = np.maximum(_excess, _ce)",
+            "if np.any(_excess > 0) and len(df) > 1:",
+            "    from scipy.stats import rankdata",
+            "    _probs = np.clip((rankdata(_excess, method='average') - 1.0) / max(1, len(df) - 1), 0.0, 1.0)",
+            "else:",
+            "    _probs = np.zeros(len(df), dtype=float)",
+            "df['anomaly_univariate_iqr'] = np.round(_probs, 6)",
+            "df['anomaly_flag'] = _flagged.astype(int)",
+            "df['anomaly_score_ensemble'] = np.round(_probs, 6)",
+            "df['anomaly_vote_count'] = _flagged.astype(int)",
+        ])
+
+        action = TransformationAction(
+            step_id=start_step_id,
+            module="anomaly",
+            action_type="detect_anomalies_small_sample_iqr",
+            target_columns=[
+                "anomaly_flag",
+                "anomaly_score_ensemble",
+                "anomaly_vote_count",
+                "anomaly_univariate_iqr",
+            ],
+            parameters={
+                "small_sample_fallback": True,
+                "n_rows": n_rows,
+                "iqr_multiplier": 1.5,
+                "n_anomalies": n_anomalies,
+                "anomaly_rate": anomaly_rate,
+            },
+            code_snippet=code_snippet,
+        )
+
+        score_obj = DetectorScore(
+            algorithm=AnomalyAlgorithm.UNIVARIATE_IQR,
+            raw_scores=excess_scores,
+            binary_flags=np.where(ensemble_flags == 1, -1, 1),
+            calibrated_probs=ensemble_probs,
+            n_detected=n_anomalies,
+            detection_rate=anomaly_rate,
+        )
+
+        artifacts: Dict[str, Any] = {}
+        if self.config.generate_artifacts:
+            artifacts = self._build_figures(
+                result_df=result_df,
+                numeric_cols=numeric_cols,
+                detector_scores={"univariate_iqr": score_obj},
+                ensemble_probs=ensemble_probs,
+                ensemble_flags=ensemble_flags,
+            )
+            artifacts["flagged_records"] = result_df.loc[
+                result_df["anomaly_flag"].eq(1)
+            ].copy(deep=True)
+
+        metrics = {
+            "n_rows": n_rows,
+            "n_numeric_features": len(numeric_cols),
+            "n_anomalies": n_anomalies,
+            "anomaly_rate": anomaly_rate,
+            "anomaly_rate_pct": round(anomaly_rate * 100, 2),
+            "vote_threshold": 1,
+            "required_votes": 1,
+            "active_model_count": 1,
+            "threshold_mode": "univariate_iqr",
+            "dynamic_cutoff": dynamic_cutoff,
+            "k_sigma": self.config.k_sigma,
+            "min_vote_ratio": self.config.min_vote_ratio,
+            "active_algorithms": ["univariate_iqr"],
+            "small_sample_fallback": True,
+            "detector_summaries": {"univariate_iqr": score_obj.to_dict()},
+            "vote_consensus_counts": {
+                "zero_models": int((ensemble_flags == 0).sum()),
+                "one_model": int((ensemble_flags == 1).sum()),
+                "two_models": 0,
+                "three_models": 0,
+            },
+            "detector_disagreement_counts": {},
+            "contamination_param": self.config.contamination,
+        }
+
+        return (
+            TransformResult(
+                status=ExecutionStatus.SUCCESS,
+                transformed_df=result_df,
+                applied_actions=[action],
+                audit_log=audit_log,
+            ),
+            ModuleResult(
+                status=ExecutionStatus.SUCCESS,
+                module_name="anomaly",
+                dataset_version=dataset_version,
+                metrics=metrics,
+                issues=[msg],
+                artifacts=artifacts,
+            ),
+        )
 
     # -----------------------------------------------------------------------
     # Main Detection Pipeline
@@ -461,6 +643,16 @@ class EnsembleAnomalyDetector:
             )
 
         n_rows = len(result_df)
+        if n_rows < 100:
+            return self._detect_small_sample_iqr(
+                result_df=result_df,
+                numeric_cols=numeric_cols,
+                dataset_version=dataset_version,
+                start_step_id=start_step_id,
+                audit_log=audit_log,
+                ts=ts,
+            )
+
         audit_log.append(
             f"[{ts()}] [ANOMALY] Extracted {X.shape[1]} numeric features from {n_rows} rows."
         )
@@ -509,7 +701,13 @@ class EnsembleAnomalyDetector:
             k_sigma=self.config.k_sigma,
             min_vote_ratio=self.config.min_vote_ratio,
         )
-        individual_flags = (normalized_scores >= 0.5).astype(int)
+        individual_flags = compute_individual_flags(
+            oriented_scores,
+            normalized_scores,
+            threshold_mode=self.config.threshold_mode,
+            contamination=self.config.contamination,
+            k_sigma=self.config.k_sigma,
+        )
         vote_counts = individual_flags.sum(axis=1)
         active_model_count = len(successful_names)
         required_votes = int(np.ceil(self.config.min_vote_ratio * active_model_count))
@@ -605,29 +803,38 @@ class EnsembleAnomalyDetector:
                 "_anomaly_raw_scores.append(-_anomaly_svm.decision_function(_anomaly_X_svm))",
             ])
         code_lines.extend([
+            "from scipy.stats import rankdata",
             "_anomaly_scores = np.column_stack(_anomaly_raw_scores)",
-            "for _anomaly_index in range(_anomaly_scores.shape[1]):",
+            "_anomaly_n, _anomaly_m = _anomaly_scores.shape",
+            "_anomaly_norm = np.zeros((_anomaly_n, _anomaly_m), dtype=float)",
+            "_anomaly_z_cols = np.zeros((_anomaly_n, _anomaly_m), dtype=float)",
+            "for _anomaly_index in range(_anomaly_m):",
             "    _anomaly_column = _anomaly_scores[:, _anomaly_index]",
             "    _anomaly_finite = np.isfinite(_anomaly_column)",
             "    if not _anomaly_finite.any():",
-            "        _anomaly_scores[:, _anomaly_index] = 0.0",
-            "    else:",
-            "        _anomaly_scores[~_anomaly_finite, _anomaly_index] = _anomaly_column[_anomaly_finite].min()",
-            "_anomaly_mins = np.min(_anomaly_scores, axis=0)",
-            "_anomaly_ptp = np.ptp(_anomaly_scores, axis=0)",
-            "_anomaly_ptp[_anomaly_ptp == 0] = 1.0",
-            "_anomaly_norm = np.clip((_anomaly_scores - _anomaly_mins) / (_anomaly_ptp + 1e-9), 0.0, 1.0)",
+            "        continue",
+            "    _anomaly_clean = np.where(_anomaly_finite, _anomaly_column, float(_anomaly_column[_anomaly_finite].min()))",
+            "    if np.ptp(_anomaly_clean) > 1e-12 and _anomaly_n > 1:",
+            "        _anomaly_norm[:, _anomaly_index] = np.clip((rankdata(_anomaly_clean, method='average') - 1.0) / (_anomaly_n - 1.0), 0.0, 1.0)",
+            "    _anomaly_med = float(np.median(_anomaly_clean))",
+            "    _anomaly_mad = float(np.median(np.abs(_anomaly_clean - _anomaly_med)))",
+            "    _anomaly_scale = 1.4826 * _anomaly_mad if _anomaly_mad > 1e-9 else float(np.std(_anomaly_clean))",
+            "    if _anomaly_scale > 1e-9:",
+            "        _anomaly_z_cols[:, _anomaly_index] = (_anomaly_clean - _anomaly_med) / _anomaly_scale",
             "_anomaly_ensemble = np.mean(_anomaly_norm, axis=1)",
             f"_anomaly_threshold_mode = {self.config.threshold_mode!r}",
-            "_anomaly_mu = float(np.mean(_anomaly_ensemble))",
-            "_anomaly_sigma = float(np.std(_anomaly_ensemble))",
+            f"_anomaly_required = int(np.ceil({self.config.min_vote_ratio} * _anomaly_m))",
             "if _anomaly_threshold_mode == 'adaptive_3sigma':",
-            f"    _anomaly_cutoff = _anomaly_mu + 1.0 if _anomaly_sigma < 1e-6 else _anomaly_mu + ({self.config.k_sigma} * _anomaly_sigma)",
+            f"    _anomaly_per_z = max(1.5, 0.75 * {self.config.k_sigma!r}) if {self.config.k_sigma!r} > 0.0 else 0.0",
+            "    _anomaly_individual = (_anomaly_z_cols >= _anomaly_per_z).astype(int)",
+            "    df['anomaly_vote_count'] = np.sum(_anomaly_individual, axis=1)",
+            "    _anomaly_z_ens = np.mean(_anomaly_z_cols, axis=1)",
+            f"    _anomaly_tail = (_anomaly_z_ens >= {self.config.k_sigma!r}) & (df['anomaly_vote_count'].to_numpy() >= _anomaly_required)",
+            "    _anomaly_cutoff = float(np.min(_anomaly_ensemble[_anomaly_tail])) if np.any(_anomaly_tail) else float(np.max(_anomaly_ensemble)) + 1.0",
             "else:",
+            f"    _anomaly_individual = (_anomaly_norm >= {1.0 - self.config.contamination!r}).astype(int)",
+            "    df['anomaly_vote_count'] = np.sum(_anomaly_individual, axis=1)",
             f"    _anomaly_cutoff = float(np.quantile(_anomaly_ensemble, {1.0 - self.config.contamination!r}))",
-            "_anomaly_individual = (_anomaly_norm >= 0.5).astype(int)",
-            "df['anomaly_vote_count'] = np.sum(_anomaly_individual, axis=1)",
-            f"_anomaly_required = int(np.ceil({self.config.min_vote_ratio} * _anomaly_norm.shape[1]))",
             "df['anomaly_score_ensemble'] = np.round(_anomaly_ensemble, 6)",
             "df['anomaly_flag'] = ((_anomaly_ensemble >= _anomaly_cutoff) & "
             "(df['anomaly_vote_count'] >= _anomaly_required)).astype(int)",

@@ -20,12 +20,13 @@ def _header(source: bytes, fingerprint: str) -> bytes:
 
 def build_pipeline(
     actions: list[TransformationAction], *, dataset_name: str, version_chain: list[str],
-    input_csv_path: str, output_dir: Path, fingerprint: str,
+    input_csv_path: str, output_dir: Path, fingerprint: str, output_file: str = "cleaned_dataset.csv",
+    delimiter: str | None = None, encoding: str | None = None,
 ) -> bytes:
     """Compile without executing and atomically publish the exact bytes returned."""
     source = PipelineScriptGenerator().generate(
         actions, dataset_name=dataset_name, version_chain=version_chain,
-        input_csv_path=input_csv_path, output_csv_path="cleaned_dataset.csv",
+        input_csv_path=input_csv_path, output_csv_path=output_file, delimiter=delimiter, encoding=encoding,
         validate_snippets=True,
     )
     # Streamlit's code viewer drops a terminal newline; publish exactly what it shows.

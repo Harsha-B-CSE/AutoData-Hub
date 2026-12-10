@@ -677,3 +677,131 @@ def test_export_rate_and_lossy_codec_keep_true_peak_headroom():
 
     assert calculate_true_peak_dbfs(wav_audio, target_rate) <= -0.45
     assert calculate_true_peak_dbfs(ogg_audio, target_rate) <= -0.45
+
+
+def test_denoiser_dual_path_lookup_and_zero_crash_fallback(tmp_path, monkeypatch):
+    from pathlib import Path
+    from core.model_registry import ExecutionTier, ModelRegistry
+
+    home_dir = tmp_path / "home"
+    cache_dir = home_dir / ".cache" / "deepfilternet"
+    cache_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home_dir))
+    monkeypatch.delenv("AUTODATA_VOICE_MODEL_DIR", raising=False)
+    monkeypatch.delenv("AUTODATA_VOICE_MODELS_DIR", raising=False)
+    monkeypatch.delenv("AUTODATA_DFNET3_MODEL", raising=False)
+
+    # Zero-byte file must be ignored cleanly and degrade without raising
+    empty_dir = tmp_path / "empty_voice"
+    empty_dir.mkdir()
+    (empty_dir / "deepfilternet3.onnx").write_bytes(b"")
+    audio = _tone(16_000, 0.1)
+
+    fallback = apply_deepfilternet3_sota(
+        audio,
+        sr=16_000,
+        device_ctx={
+            "voice_model_dir": str(empty_dir),
+            "onnxruntime_available": True,
+            "device": "cpu",
+            "execution_provider": "CPUExecutionProvider",
+        },
+    )
+    assert fallback["status"] == "fallback"
+    assert fallback["tier_used"] == "tier1"
+    assert fallback["registry_tier"] == ExecutionTier.CLASSICAL_FALLBACK.value
+    assert fallback["fallback_reason"] == "weights_missing"
+    assert fallback["engine_used"] == "Tier1_STFT_Spectral_Gating"
+    assert fallback["weights_available"] is False
+    assert np.all(np.isfinite(fallback["audio"]))
+
+    # Dual-path lookup picks up ~/.cache/deepfilternet when workspace dirs are empty
+    import modules.voice.denoiser_sota as denoiser_sota
+
+    cached_weight = cache_dir / "deepfilternet3.onnx"
+    cached_weight.write_bytes(b"corrupt-or-stub-onnx")
+    monkeypatch.setattr(denoiser_sota, "_voice_model_roots", lambda: (empty_dir,))
+    monkeypatch.setattr(ModelRegistry, "resolve_weight_path", classmethod(lambda cls, key: cached_weight if key == "deepfilternet3" else None))
+
+    resolved = apply_deepfilternet3_sota(
+        audio,
+        sr=16_000,
+        device_ctx={
+            "onnxruntime_available": False,
+            "torch_available": False,
+            "device": "cpu",
+            "execution_provider": "unavailable",
+        },
+    )
+    assert resolved["model_path"] == str(cached_weight)
+    assert resolved["weights_available"] is True
+    assert resolved["status"] == "fallback"
+    assert resolved["fallback_reason"] == "onnxruntime_unavailable"
+    assert np.all(np.isfinite(resolved["audio"]))
+
+
+def test_compute_sisdr_zero_mean_centering_and_epsilon_floor():
+    from modules.voice.audio_metrics import _EPSILON
+
+    assert _EPSILON == 1e-10
+    ref = _tone(16_000, 0.2).astype(np.float64)
+    est = 0.7 * ref + 0.01 * np.roll(ref, 17)
+
+    sisdr_clean = compute_sisdr(ref, est)
+    sisdr_dc = compute_sisdr(ref + 50.0, est - 25.0)
+    assert np.isclose(sisdr_clean, sisdr_dc, atol=1e-6)
+
+    # Silent / constant signals exercise the _EPSILON = 1e-10 floor without NaN/Inf
+    zero_score = compute_sisdr(np.zeros(512, dtype=np.float32), np.zeros(512, dtype=np.float32))
+    assert np.isfinite(zero_score)
+    assert np.isclose(zero_score, 0.0, atol=1e-9)
+
+
+def test_long_audio_stays_float32_and_completes_without_oom(tmp_path, monkeypatch):
+    """Long multi-minute 48 kHz-equivalent audio stays float32 and completes without OOM.
+
+    The signal exceeds both the BWE chunk threshold (1_440_000 samples at 16 kHz)
+    and the limiter chunk threshold (1_440_000 samples at 48 kHz), exercising the
+    chunked processing paths.  Output must remain np.float32 (never float64).
+    """
+    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(tmp_path))
+    context = {
+        "device": "cpu",
+        "device_name": "CPU Host",
+        "providers": ["CPUExecutionProvider"],
+        "available_providers": ["CPUExecutionProvider"],
+        "execution_provider": "CPUExecutionProvider",
+        "vram_allocated_mb": 0.0,
+        "cpu_threads": 2,
+        "cuda_available": False,
+        "onnx_cuda_available": False,
+        "autocast_enabled": False,
+        "onnxruntime_available": True,
+        "torch_available": False,
+    }
+
+    # ~100 seconds at 16 kHz = 1_600_000 samples (> both chunk thresholds)
+    sample_rate = 16_000
+    duration_s = 100
+    n = sample_rate * duration_s
+    t = np.arange(n, dtype=np.float32) / sample_rate
+    long_audio = (0.1 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    result = enhance_voice(
+        long_audio,
+        sample_rate,
+        processing_mode="tier1",
+        mode="file_offline",
+        enable_bandwidth_extension=True,
+        boost_db=3.0,
+        device_ctx=context,
+    )
+
+    assert result.transformed_audio is not None
+    assert result.transformed_audio.dtype == np.float32, (
+        f"Expected float32, got {result.transformed_audio.dtype}"
+    )
+    assert result.sample_rate == 48_000
+    assert np.all(np.isfinite(result.transformed_audio))
+    assert float(np.max(np.abs(result.transformed_audio))) <= 1.0
+    assert result.transformed_audio.size > 0

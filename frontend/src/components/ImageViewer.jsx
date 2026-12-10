@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { ZoomIn, ZoomOut, RotateCcw, AlertTriangle, ShieldCheck, Eye, Sparkles } from 'lucide-react';
-import { api } from '../services/api';
+import { ApiImage } from './ApiAssets';
 
-export default function ImageViewer({ datasetId, previewData }) {
+export default function ImageViewer({ api, datasetId, previewData }) {
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -18,9 +18,6 @@ export default function ImageViewer({ datasetId, previewData }) {
   }
 
   const currentImage = previewData.images[selectedIdx];
-  const imageUrl = currentImage
-    ? api.getDatasetImageUrl(datasetId, currentImage.relative_path || currentImage.name)
-    : '';
 
   const handleMouseDown = (e) => {
     setIsDragging(true);
@@ -98,10 +95,12 @@ export default function ImageViewer({ datasetId, previewData }) {
             onMouseLeave={handleMouseUp}
             className="w-full h-full flex items-center justify-center"
           >
-            {imageUrl && (
-              <img
-                src={imageUrl}
-                alt={currentImage?.name}
+            {currentImage && (
+              <ApiImage
+                api={api}
+                datasetId={datasetId}
+                name={currentImage.relative_path || currentImage.name}
+                alt={currentImage.name}
                 draggable={false}
                 style={{
                   transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
@@ -184,7 +183,6 @@ export default function ImageViewer({ datasetId, previewData }) {
         </h4>
         <div className="flex items-center gap-2 overflow-x-auto pb-2">
           {previewData.images.map((img, idx) => {
-            const thumbUrl = api.getDatasetImageUrl(datasetId, img.relative_path || img.name);
             const isSelected = idx === selectedIdx;
             return (
               <div
@@ -197,8 +195,10 @@ export default function ImageViewer({ datasetId, previewData }) {
                   isSelected ? 'border-brand-500 scale-105 shadow-md' : 'border-slate-800 hover:border-slate-600 opacity-70 hover:opacity-100'
                 }`}
               >
-                <img
-                  src={thumbUrl}
+                <ApiImage
+                  api={api}
+                  datasetId={datasetId}
+                  name={img.relative_path || img.name}
                   alt={img.name}
                   className="w-full h-full object-cover"
                 />

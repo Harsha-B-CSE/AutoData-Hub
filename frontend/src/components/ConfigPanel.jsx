@@ -13,7 +13,6 @@ import {
   Sparkles,
   Info
 } from 'lucide-react';
-import { api } from '../services/api';
 
 /**
  * Clean, lightweight Tooltip component explaining technical concepts in everyday language.
@@ -44,6 +43,7 @@ function SettingTooltip({ text }) {
 }
 
 export default function ConfigPanel({
+  api,
   engineType = 'tabular',
   datasetId,
   previewData = null,
@@ -56,6 +56,7 @@ export default function ConfigPanel({
   const [loading, setLoading] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [presetError, setPresetError] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   // Tabular State (with sensible recommended defaults)
@@ -185,6 +186,7 @@ export default function ConfigPanel({
   }, []);
 
   const loadPresets = async () => {
+    setPresetError('');
     try {
       const data = await api.getConfigPresets();
       setPresets(data);
@@ -194,7 +196,7 @@ export default function ConfigPanel({
         applyPreset(match);
       }
     } catch (err) {
-      console.error(err);
+      setPresetError(err.message);
     }
   };
 
@@ -224,7 +226,7 @@ export default function ConfigPanel({
       setSaveName('');
       await loadPresets();
     } catch (err) {
-      alert(err.message);
+      if (err.name !== 'AbortError') alert(err.message);
     } finally {
       setIsSaving(false);
     }
@@ -243,7 +245,7 @@ export default function ConfigPanel({
         onJobDispatched(res.job_id);
       }
     } catch (err) {
-      alert(err.message || 'Failed to dispatch pipeline.');
+      if (err.name !== 'AbortError') alert(err.message || 'Failed to dispatch pipeline.');
     } finally {
       setLoading(false);
     }
@@ -251,6 +253,7 @@ export default function ConfigPanel({
 
   return (
     <div className="bg-slate-900/80 backdrop-blur-md border border-slate-800/80 rounded-2xl p-6 space-y-6 shadow-xl">
+      {presetError && <p role="alert" className="text-xs text-red-400">{presetError}</p>}
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div>

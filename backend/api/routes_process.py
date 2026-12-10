@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.db.session import get_db
 from backend.db.models import Dataset, ProcessingJob, PipelineConfig
+from backend.core.auth import TenantContext, require_auth
 from backend.core.orchestrator import ProcessingOrchestrator
 from backend.api.routes_config import DEFAULT_PRESETS
 
@@ -22,13 +23,18 @@ class ProcessRequest(BaseModel):
 def dispatch_process_job(
     payload: ProcessRequest,
     background_tasks: BackgroundTasks,
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
     Submits a dataset preprocessing job, creates Job record in database,
     and dispatches execution asynchronously.
     """
-    dataset = db.query(Dataset).filter(Dataset.id == payload.dataset_id).first()
+    dataset = (
+        db.query(Dataset)
+        .filter(Dataset.id == payload.dataset_id, Dataset.tenant_id == auth.tenant_id)
+        .first()
+    )
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
 
@@ -40,8 +46,11 @@ def dispatch_process_job(
         # Check if built-in
         builtin = next((p for p in DEFAULT_PRESETS if p["id"] == payload.config_id), None)
         if builtin:
+            if builtin["engine_type"] != dataset.file_type:
+                raise HTTPException(status_code=400, detail="Preset engine does not match dataset type")
             # Create a persistent config record for this run
             cfg = PipelineConfig(
+                tenant_id=auth.tenant_id,
                 name=builtin["name"],
                 engine_type=builtin["engine_type"],
                 parameters_json=json.dumps(final_parameters if final_parameters else builtin["parameters"]),
@@ -51,14 +60,23 @@ def dispatch_process_job(
             db.refresh(cfg)
             resolved_config_id = cfg.id
         else:
-            db_cfg = db.query(PipelineConfig).filter(PipelineConfig.id == payload.config_id).first()
-            if db_cfg:
-                resolved_config_id = db_cfg.id
-                if not final_parameters and db_cfg.parameters_json:
-                    final_parameters = json.loads(db_cfg.parameters_json)
+            db_cfg = (
+                db.query(PipelineConfig)
+                .filter(
+                    PipelineConfig.id == payload.config_id,
+                    PipelineConfig.tenant_id == auth.tenant_id,
+                )
+                .first()
+            )
+            if db_cfg is None:
+                raise HTTPException(status_code=404, detail="Configuration preset not found")
+            if db_cfg.engine_type != dataset.file_type:
+                raise HTTPException(status_code=400, detail="Preset engine does not match dataset type")
+            resolved_config_id = db_cfg.id
     elif final_parameters:
         # Save custom one-off config
         cfg = PipelineConfig(
+            tenant_id=auth.tenant_id,
             name="Custom Execution",
             engine_type=dataset.file_type,
             parameters_json=json.dumps(final_parameters),
@@ -74,6 +92,7 @@ def dispatch_process_job(
 
     job = ProcessingJob(
         id=str(uuid.uuid4()),
+        tenant_id=auth.tenant_id,
         dataset_id=dataset.id,
         config_id=resolved_config_id,
         status="QUEUED",

@@ -234,3 +234,14 @@ def test_atomic_replace_failure_keeps_original_and_cleans_staging(output, monkey
         code_builder.build_pipeline([], dataset_name="test", version_chain=["raw"],
                                     input_csv_path="input.csv", output_dir=output, fingerprint="test")
     assert list(output.iterdir()) == [path] and path.read_bytes() == b"original"
+
+
+def test_native_input_and_output_selection_invalidate_signed_replay(output):
+    app = _app(current_filename="records.parquet")
+    assert app.text_input[0].value == "records.parquet"
+    _generate(app)
+    assert b"pd.read_parquet" in _download(app)
+    app.selectbox(key="pipeline_output_format").set_value(".jsonl").run()
+    assert _download(app) is None
+    _generate(app)
+    assert b"df.to_json('cleaned_dataset.jsonl', orient='records', lines=True" in _download(app)

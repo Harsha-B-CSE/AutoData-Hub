@@ -20,7 +20,7 @@ def render_tab_video_export(result, source_name: str) -> None:
         ),
         deliverable="1080p MP4, extracted frames ZIP, and a separate telemetry JSON download.",
     )
-    render_video_download_panel()
+    render_video_download_panel(result.module_result.metrics)
     st.download_button(
         "Download Video Telemetry (JSON)",
         data=manifest_bytes(result, source_name),

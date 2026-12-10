@@ -32,12 +32,24 @@ def render_tab_video_overview(result) -> None:
     if metrics.get("neural_applied"):
         st.success(
             f"⚡ Active Engine: **Tier-2 SOTA Neural Video Pipeline ({metrics.get('neural_model')} · "
-            f"{metrics.get('neural_runtime')})** — Enhanced {metrics.get('neural_frames_enhanced', 0)} keyframes."
+            f"{metrics.get('neural_runtime')} · device={metrics.get('device_used')})** — "
+            f"Enhanced {metrics.get('neural_frames_enhanced', 0)} keyframes · budget {metrics.get('budget_mib')} MiB."
         )
     elif metrics.get("processing_tier") == "tier2" and metrics.get("neural_fallback_reason"):
-        st.warning(
-            f"⚠️ Tier-2 Neural Video fell back to **Tier-1 Classical** ({metrics.get('neural_fallback_reason')})."
-        )
+        reason = metrics.get("neural_fallback_reason")
+        if reason == "neural_workspace_exceeds_budget":
+            st.warning(
+                f"⚠️ Tier-2 Neural Video fell back to **Tier-1 Classical** ({reason}). "
+                f"The neural workspace did not fit the configured budget of {metrics.get('budget_mib')} MiB "
+                f"on device {metrics.get('device_used')}. "
+                "Run `python -m utils.auto_tune_env` to auto-tune `.env` for your hardware, "
+                "or raise `VIDEO_MEMORY_BUDGET_MIB` / `VIDEO_CUDA_MEMORY_BUDGET_MIB` in `.env` "
+                "if your hardware has sufficient RAM/VRAM."
+            )
+        else:
+            st.warning(
+                f"⚠️ Tier-2 Neural Video fell back to **Tier-1 Classical** ({reason})."
+            )
     elif video_tier == ExecutionTier.SOTA_NEURAL:
         st.info(
             "ℹ️ Active Engine: **Tier-1 Classical Video Pipeline (HSV Cuts + EMA Color + Optical Flow)** — "
@@ -58,8 +70,9 @@ def render_tab_video_overview(result) -> None:
     c3.metric("Est. Peak Workspace", f"{metrics['memory_mb']:.2f} MiB")
     c4.metric("Min d_corr", f"{metrics['min_scene_correlation']:.3f}")
     retained = metrics["retained_original_bytes"] + metrics["retained_output_bytes"]
-    total = metrics["reported_frame_count"] or "unknown"
+    total = metrics.get("coverage_total_frames") or metrics["reported_frame_count"] or "unknown"
     st.caption(
+        f"Device: {metrics.get('device_used', 'cpu')} · Budget: {metrics.get('budget_mib', '?')} MiB · "
         f"Stride {metrics['sample_every_n_frames']} | Last sampled source frame: "
         f"{metrics['last_sampled_frame_index']} (zero-based; reported frame count: {total}) | "
         f"Analysis: {metrics['analysis_width']} x {metrics['analysis_height']} | "

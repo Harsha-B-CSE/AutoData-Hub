@@ -62,7 +62,7 @@ def downmix_to_mono(
         raise ValueError("channel_axis must be 0 or 1.")
     if audio.shape[channel_axis] > MAX_AUDIO_CHANNELS:
         raise ValueError(f"Audio exceeds the {MAX_AUDIO_CHANNELS}-channel limit.")
-    return np.ascontiguousarray(np.mean(audio, axis=channel_axis, dtype=np.float64), dtype=np.float32)
+    return np.ascontiguousarray(np.mean(audio, axis=channel_axis, dtype=np.float32), dtype=np.float32)
 
 
 def resample_audio(
