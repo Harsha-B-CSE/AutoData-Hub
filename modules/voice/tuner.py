@@ -123,7 +123,7 @@ def analyze_audio_spectrum(
     if sr <= 0:
         raise ValueError("sr must be positive.")
     audio = downmix_to_mono(audio_signal)
-    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) if audio.size else 0.0
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float32)))) if audio.size else 0.0
     peak = float(np.max(np.abs(audio))) if audio.size else 0.0
     crest_factor_db = (
         float(20.0 * np.log10((peak + 1e-12) / (rms + 1e-12)))
@@ -214,7 +214,7 @@ def apply_parametric_eq(
         _peaking_sos(sr, 1_800.0, mid_gain_db * 0.55, q=1.0),
         _shelf_sos(sr, 6_000.0, high_gain_db, high=True),
     )
-    equalized = audio.astype(np.float64, copy=False)
+    equalized = audio.astype(np.float32, copy=False)
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",

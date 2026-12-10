@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.config import settings
+from backend.core.orchestrator import ProcessingOrchestrator
 from backend.db.session import init_db
 from backend.core.exceptions import AppException, app_exception_handler
 from backend.api.routes_upload import router as upload_router
@@ -17,8 +18,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: ensure tables are created
+    # Startup: ensure tables exist and recover orphaned PROCESSING jobs.
     init_db()
+    ProcessingOrchestrator.recover_orphaned_jobs()
     yield
     # Shutdown logic if needed
 

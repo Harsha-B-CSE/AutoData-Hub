@@ -284,3 +284,55 @@ def test_classical_badge_never_starts_neural_discovery(monkeypatch):
     assert not app.exception
     assert any("CPU Host Mode" in md.value and "OpenCV CPU" in md.value for md in app.markdown)
     probe.assert_not_called()
+
+
+def test_core_and_modules_have_zero_streamlit_imports():
+    from verify_codebase import _check_framework_boundary
+
+    _check_framework_boundary()
+
+
+def test_parallel_cold_lookups_create_one_native_session(ort, model_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from time import sleep
+
+    start = Barrier(4)
+
+    def construct(*args, **kwargs):
+        sleep(0.03)  # Simulate a native constructor that releases the GIL.
+        return object()
+
+    def lookup(_):
+        start.wait(timeout=5)
+        return gpu.get_vision_inference_session(model_path, [CPU])
+
+    ort.InferenceSession = Mock(side_effect=construct)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        sessions = list(pool.map(lookup, range(4)))
+    assert all(session is sessions[0] for session in sessions)
+    ort.InferenceSession.assert_called_once()
+
+
+def test_onnx_session_cache_evicts_lru_after_maxsize_two(ort, tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu.os, "cpu_count", lambda: 4)
+    ort.get_available_providers.return_value = [CPU]
+    ort.InferenceSession = Mock(side_effect=lambda *args, **kwargs: object())
+
+    paths = [tmp_path / f"model_{idx}.onnx" for idx in range(3)]
+    for path in paths:
+        path.write_bytes(b"graph")
+
+    s0 = gpu.get_vision_inference_session(paths[0], [CPU])
+    s1 = gpu.get_vision_inference_session(paths[1], [CPU])
+    # Touch paths[0] so paths[1] becomes the least recently used entry
+    assert gpu.get_vision_inference_session(paths[0], [CPU]) is s0
+    # Adding paths[2] should evict paths[1], keeping paths[0] cached
+    s2 = gpu.get_vision_inference_session(paths[2], [CPU])
+    assert gpu.get_vision_inference_session(paths[0], [CPU]) is s0
+    assert gpu.get_vision_inference_session(paths[2], [CPU]) is s2
+    assert ort.InferenceSession.call_count == 3
+    # Requesting paths[1] again must rebuild it because maxsize=2 evicted it
+    s1_rebuilt = gpu.get_vision_inference_session(paths[1], [CPU])
+    assert s1_rebuilt is not s1
+    assert ort.InferenceSession.call_count == 4

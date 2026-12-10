@@ -29,3 +29,11 @@ def get_db():
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Ensure existing SQLite files receive the tenant_id column safely.
+    with engine.begin() as conn:
+        for table in ("datasets", "pipeline_configs", "processing_jobs"):
+            cols = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()}
+            if cols and "tenant_id" not in cols:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE {table} ADD COLUMN tenant_id VARCHAR(64) NOT NULL DEFAULT 'default'"
+                )

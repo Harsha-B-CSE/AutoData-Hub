@@ -21,6 +21,7 @@ import streamlit as st
 from core.dataset_manager import DatasetManager
 from core.schema_inference import ModuleResult, TransformationAction
 from modules.script_gen import code_builder
+from modules.script_gen.exporter import REPLAY_INPUT_SUFFIXES, REPLAY_OUTPUT_SUFFIXES
 from ui.theme import badge, section_header
 from ui.utils_ux import render_tab_guidance_header
 
@@ -326,7 +327,7 @@ def _render_pdf_report_generator(
 
 def _pipeline_fingerprint(
     version_key: str, versions: dict[str, pd.DataFrame], action_ledger: list[TransformationAction],
-    input_csv_path: str, df: pd.DataFrame | None,
+    input_csv_path: str, df: pd.DataFrame | None, output_file: str,
 ) -> str:
     """Derive a session-private key for this dataset, lineage, ledger and input."""
     state = st.session_state
@@ -347,7 +348,8 @@ def _pipeline_fingerprint(
         "identity": identity,
         "version": version_key,
         "chain": list(versions),
-        "input_csv": input_csv_path,
+        "input": input_csv_path, "output": output_file, "replay_format_version": 2,
+        "text_options": state.get("replay_text_options"),
         "actions": [a.to_dict() for a in action_ledger],
     }
     encoded = json.dumps(payload, default=str).encode("utf-8")
@@ -363,21 +365,23 @@ def _render_pipeline_viewer(
     dataset_name = str(state.get("current_filename") or "dataset")
     filename = PureWindowsPath(dataset_name).name
     input_csv_path = st.text_input(
-        "Input CSV path for pipeline.py", value=filename if filename.lower().endswith(".csv") else "input.csv",
-        help="Use the original CSV, or a CSV copy of the raw input for other formats. "
-             "This path is used only when you run the downloaded script locally.",
+        "Local input file for pipeline.py", value=filename if PureWindowsPath(filename).suffix.lower() in REPLAY_INPUT_SUFFIXES else "input.csv",
+        help="Use a local delimited text, Excel, Parquet, Feather, JSON or JSON Lines file. "
+             "For a database source, supply a local export; credentials are not included.",
     )
+    output_suffix = st.selectbox("Replay output format", REPLAY_OUTPUT_SUFFIXES, key="pipeline_output_format")
+    output_file = f"cleaned_dataset{output_suffix}"
     st.caption(
         f"{len(action_ledger)} actions are logged. The script replays their validated snippets "
-        "and writes cleaned_dataset.csv."
+        f"and writes {output_file}."
         if action_ledger else
-        "No actions are logged. Generate a starter that reads the CSV and writes cleaned_dataset.csv "
+        f"No actions are logged. Generate a starter that reads the input file and writes {output_file} "
         "without applying any transformations."
     )
     generate = st.button("Generate pipeline.py", key="btn_force_gen_script", width="stretch",
                          disabled=not input_csv_path.strip())
     if not input_csv_path.strip():
-        st.info("Enter the input CSV path to enable generation.")
+        st.info("Enter a local input path to enable generation.")
         return
 
     try:
@@ -391,7 +395,7 @@ def _render_pipeline_viewer(
             history = {}
         versions = {str(key): frame for key, frame in history.items()
                     if isinstance(frame, pd.DataFrame) and not frame.empty}
-        fingerprint = _pipeline_fingerprint(version_key, versions, action_ledger, input_csv_path, df)
+        fingerprint = _pipeline_fingerprint(version_key, versions, action_ledger, input_csv_path, df, output_file)
         if generate:
             version_chain = list(versions)
             if version_key and version_key not in version_chain:
@@ -399,7 +403,8 @@ def _render_pipeline_viewer(
             with st.spinner("Validating and generating pipeline.py..."):
                 pipeline_bytes = code_builder.build_pipeline(
                     action_ledger, dataset_name=dataset_name, version_chain=version_chain,
-                    input_csv_path=input_csv_path, output_dir=output_dir, fingerprint=fingerprint,
+                    input_csv_path=input_csv_path, output_dir=output_dir, fingerprint=fingerprint, output_file=output_file,
+                    **((state.get("replay_text_options") or {}) if PureWindowsPath(input_csv_path).suffix.lower() == PureWindowsPath(filename).suffix.lower() else {}),
                 )
             st.success("Generated output/pipeline.py. No code was executed.")
         elif cached is not None and state.get("pipeline_fingerprint_cache") == fingerprint:
@@ -459,6 +464,27 @@ def render_export_tab(
         selected = st.session_state.get("active_version")
         notice = "The selected version has no exportable data. " if selected is not None and str(selected) != export_version else ""
         st.info(f"{notice}Exporting **{export_version}** ({rows:,} rows × {columns:,} columns).")
+        history = st.session_state.get("dataset_versions")
+        lineage = (
+            [str(k) for k, v in history.items() if isinstance(v, pd.DataFrame) and not v.empty]
+            if isinstance(history, dict)
+            else []
+        )
+        lineage_text = " → ".join(lineage) if lineage else export_version
+        cached_pdf = st.session_state.get("pdf_bytes_cache")
+        cached_pipe = st.session_state.get("pipeline_bytes_cache")
+        upload_fp = st.session_state.get("processed_upload_fingerprint")
+        artifact_sha = (
+            hashlib.sha256(cached_pipe).hexdigest()
+            if isinstance(cached_pipe, (bytes, bytearray))
+            else (
+                hashlib.sha256(cached_pdf).hexdigest()
+                if isinstance(cached_pdf, (bytes, bytearray))
+                else (str(upload_fp) if upload_fp else None)
+            )
+        )
+        checksum_suffix = f" | SHA-256: `{artifact_sha}`" if artifact_sha else ""
+        st.caption(f"Version lineage: `{lineage_text}`{checksum_suffix}")
         _render_download_buttons(clean_df, version_key=export_version)
     else:
         st.info("No non-empty dataset to download. Upload a CSV or XLSX in the sidebar, or select a tabular version with rows and columns.")

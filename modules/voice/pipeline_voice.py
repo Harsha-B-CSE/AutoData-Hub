@@ -46,6 +46,13 @@ from modules.voice.tuner import apply_parametric_eq
 BASELINE_SAMPLE_RATE = 16_000
 BANDWIDTH_EXTENSION_SAMPLE_RATE = 48_000
 
+# Chunked processing thresholds for long audio files.  Audio exceeding
+# CHUNK_THRESHOLD_SAMPLES is processed in bounded chunks with overlap-add /
+# crossfade so peak memory stays bounded for 10+ minute 48 kHz files.
+CHUNK_THRESHOLD_SAMPLES = 1_440_000  # ~30 s at 48 kHz / ~90 s at 16 kHz
+CHUNK_SIZE_SAMPLES = 240_000         # ~15 s at 16 kHz
+CHUNK_OVERLAP_SAMPLES = 16_000       # ~1 s at 16 kHz
+
 
 @dataclass
 class VoiceTransformResult(TransformResult):
@@ -96,6 +103,124 @@ def _step(
     elapsed = (time.perf_counter() - started) * 1_000.0
     timing[name] = elapsed
     queue.append({"step": name, "elapsed_ms": elapsed, "status": "complete", **details})
+
+
+def _crossfade_48k(previous: np.ndarray, current: np.ndarray, overlap: int) -> np.ndarray:
+    """Crossfade previous tail into current head at 48 kHz to avoid boundary clicks."""
+    if previous.size == 0:
+        return current.copy()
+    if current.size == 0 or overlap <= 0:
+        return np.concatenate((previous, current)).astype(np.float32, copy=False)
+    overlap = min(overlap, previous.size, current.size)
+    fade_out = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
+    fade_in = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
+    tail = previous[-overlap:].astype(np.float32, copy=False) * fade_out
+    head = current[:overlap].astype(np.float32, copy=False) * fade_in
+    blended = tail + head
+    result = np.empty(previous.size + current.size - overlap, dtype=np.float32)
+    result[: previous.size - overlap] = previous[: previous.size - overlap]
+    result[previous.size - overlap : previous.size - overlap + overlap] = blended
+    result[previous.size - overlap + overlap :] = current[overlap:]
+    return result
+
+
+def _process_long_audio_chunked(
+    raw_audio: np.ndarray,
+    baseline_sr: int,
+    attenuation_db: float,
+    boost_db: float,
+    low_gain_db: float,
+    mid_gain_db: float,
+    high_gain_db: float,
+    device_ctx: dict,
+) -> dict[str, Any]:
+    """Process long audio in bounded chunks with 48 kHz crossfade between chunks.
+
+    Each chunk runs the full denoise -> EQ -> bandwidth extension -> booster
+    pipeline at a fraction of the full signal length, keeping peak memory
+    bounded for 10+ minute 48 kHz files.
+    """
+    chunk_size = CHUNK_SIZE_SAMPLES
+    overlap = CHUNK_OVERLAP_SAMPLES
+    step = chunk_size - overlap
+    target_sr = BANDWIDTH_EXTENSION_SAMPLE_RATE
+
+    chunks: list[np.ndarray] = []
+    tier_used = "tier1"
+    runtime = "scipy_stft"
+    denoiser_fallback_reason: str | None = None
+    bandwidth_fallback_reason: str | None = None
+    bandwidth_fallback: str | None = None
+    bandwidth_runtime = "phase_aligned_harmonic_extension"
+
+    start = 0
+    first = True
+    while start < raw_audio.size:
+        end = min(start + chunk_size, raw_audio.size)
+        chunk = raw_audio[start:end]
+
+        # Denoise (16 kHz)
+        neural_result = apply_deepfilternet3_sota(
+            chunk, baseline_sr, attenuation_db=attenuation_db, device_ctx=device_ctx
+        )
+        chunk_enhanced = np.asarray(neural_result["audio"], dtype=np.float32)
+        if first:
+            tier_used = str(neural_result["tier_used"])
+            runtime = str(neural_result["runtime"])
+            denoiser_fallback_reason = neural_result.get("fallback_reason")
+            first = False
+
+        # EQ (16 kHz)
+        chunk_enhanced = apply_parametric_eq(
+            chunk_enhanced,
+            baseline_sr,
+            low_gain_db=low_gain_db,
+            mid_gain_db=mid_gain_db,
+            high_gain_db=high_gain_db,
+        )
+
+        # Bandwidth extension (16 kHz -> 48 kHz)
+        bw_result = apply_voicefixer_sota(
+            chunk_enhanced, baseline_sr, target_sr, device_ctx=device_ctx
+        )
+        chunk_enhanced = np.asarray(bw_result["audio"], dtype=np.float32)
+        bw_fallback = bw_result.get("fallback_reason")
+        if bw_fallback:
+            bandwidth_fallback_reason = bw_fallback
+            bandwidth_fallback = bw_fallback
+        bandwidth_runtime = str(bw_result["runtime"])
+
+        # Quality booster (48 kHz)
+        chunk_enhanced = apply_quality_booster(
+            chunk_enhanced, target_sr, boost_db=boost_db, target_peak_dbfs=-0.5
+        )
+        chunks.append(chunk_enhanced)
+
+        if end >= raw_audio.size:
+            break
+        start += step
+
+    # Crossfade-combine chunks at 48 kHz
+    combined = chunks[0]
+    for i in range(1, len(chunks)):
+        combined = _crossfade_48k(combined, chunks[i], overlap)
+
+    levels_before_boost = analyze_audio_levels(combined, target_sr)
+    quality_levels = analyze_audio_levels(combined, target_sr)
+
+    return {
+        "enhanced": combined,
+        "output_sample_rate": target_sr,
+        "tier_used": tier_used,
+        "runtime": runtime,
+        "fallback_reason": denoiser_fallback_reason,
+        "denoiser_fallback_reason": denoiser_fallback_reason,
+        "bandwidth_fallback_reason": bandwidth_fallback_reason,
+        "bandwidth_fallback": bandwidth_fallback,
+        "bandwidth_runtime": bandwidth_runtime,
+        "levels_before_boost": levels_before_boost,
+        "quality_levels": quality_levels,
+    }
 
 
 def enhance_voice(
@@ -184,12 +309,144 @@ def enhance_voice(
             )
         )
 
+
+        # Long-audio chunked path: bounded memory for 10+ minute files
+        _used_chunked_path = False
+        if execution_mode == "file_offline" and raw_audio.size > CHUNK_THRESHOLD_SAMPLES:
+            _used_chunked_path = True
+            chunked = _process_long_audio_chunked(
+                raw_audio,
+                BASELINE_SAMPLE_RATE,
+                attenuation_db=attenuation_db,
+                boost_db=boost_db,
+                low_gain_db=low_gain_db,
+                mid_gain_db=mid_gain_db,
+                high_gain_db=high_gain_db,
+                device_ctx=context,
+            )
+            enhanced = np.asarray(chunked["enhanced"], dtype=np.float32)
+            output_sample_rate = int(chunked["output_sample_rate"])
+            tier_used = str(chunked["tier_used"])
+            runtime = str(chunked["runtime"])
+            fallback_reason = chunked.get("fallback_reason") or None
+            denoiser_fallback_reason = chunked.get("denoiser_fallback_reason")
+            bandwidth_fallback_reason = chunked.get("bandwidth_fallback_reason")
+            bandwidth_fallback = chunked.get("bandwidth_fallback")
+            bandwidth_runtime = str(
+                chunked.get("bandwidth_runtime", "phase_aligned_harmonic_extension")
+            )
+            quality_levels = chunked.get("quality_levels", {})
+            levels_before_boost = chunked.get("levels_before_boost", {})
+            fallback_reasons: list[str] = []
+            if denoiser_fallback_reason:
+                fallback_reasons.append(f"DeepFilterNet3:{denoiser_fallback_reason}")
+            if bandwidth_fallback_reason:
+                fallback_reasons.append(f"MP-SENet/VoiceFixer:{bandwidth_fallback_reason}")
+            _step(
+                queue,
+                timing,
+                "denoising",
+                time.perf_counter(),
+                tier_requested=requested_tier,
+                tier_effective=effective_tier,
+                tier_used=tier_used,
+                runtime=runtime,
+                fallback_reason=fallback_reason,
+            )
+            actions.append(
+                TransformationAction(
+                    step_id=2,
+                    module="voice",
+                    action_type=(
+                        "deepfilternet3_enhancement" if tier_used == "tier2" else "spectral_gate"
+                    ),
+                    target_columns=[],
+                    parameters={
+                        "attenuation_db": attenuation_db,
+                        "tier_requested": requested_tier,
+                        "tier_effective": effective_tier,
+                        "tier_used": tier_used,
+                        "runtime": runtime,
+                        "fallback_reason": fallback_reason,
+                    },
+                )
+            )
+            if fallback_reason:
+                audit_log.append(
+                    f"Tier-2 fallback engaged ({fallback_reason}); Tier-1 spectral gating completed."
+                )
+            else:
+                audit_log.append(f"{tier_used} denoising completed via {runtime}.")
+            _step(
+                queue,
+                timing,
+                "bandwidth_extension",
+                time.perf_counter(),
+                source_sample_rate=BASELINE_SAMPLE_RATE,
+                target_sample_rate=output_sample_rate,
+                engine=bandwidth_runtime,
+                fallback_reason=bandwidth_fallback,
+            )
+            actions.append(
+                TransformationAction(
+                    step_id=4,
+                    module="voice",
+                    action_type="bandwidth_extension",
+                    target_columns=[],
+                    parameters={
+                        "source_sample_rate": BASELINE_SAMPLE_RATE,
+                        "target_sample_rate": output_sample_rate,
+                        "phase_alignment": True,
+                        "runtime": bandwidth_runtime,
+                        "fallback_reason": bandwidth_fallback,
+                    },
+                )
+            )
+            if bandwidth_fallback:
+                audit_log.append(
+                    "Neural bandwidth extension fallback engaged "
+                    f"({bandwidth_fallback}); phase-aligned harmonic extension completed."
+                )
+            else:
+                audit_log.append(
+                    f"Bandwidth extension completed via {bandwidth_runtime} at 48000 Hz."
+                )
+            _step(
+                queue,
+                timing,
+                "quality_booster",
+                time.perf_counter(),
+                target_lufs=-14.0,
+                boost_db=boost_db,
+                target_peak_dbfs=-0.5,
+                input_lufs=levels_before_boost.get("lufs", 0.0),
+                output_lufs=quality_levels.get("lufs", 0.0),
+                output_true_peak_dbfs=quality_levels.get("true_peak_dbfs", 0.0),
+            )
+            actions.append(
+                TransformationAction(
+                    step_id=5,
+                    module="voice",
+                    action_type="ebu_r128_quality_booster",
+                    target_columns=[],
+                    parameters={
+                        "target_lufs": -14.0,
+                        "boost_db": boost_db,
+                        "target_peak_dbfs": -0.5,
+                        "saturation": "tanh",
+                    },
+                )
+            )
+            audit_log.append(
+                "Applied EBU R128 normalization, tanh saturation, and -0.5 dBFS true-peak limiting."
+            )
+
         step_started = time.perf_counter()
         fallback_reasons: list[str] = []
         fallback_reason = None
         denoiser_fallback_reason = None
         bandwidth_fallback_reason = None
-        if effective_tier == "tier2":
+        if effective_tier == "tier2" and not _used_chunked_path:
             neural_result = apply_deepfilternet3_sota(
                 raw_audio,
                 BASELINE_SAMPLE_RATE,
@@ -203,7 +460,7 @@ def enhance_voice(
             denoiser_fallback_reason = fallback_reason
             if fallback_reason:
                 fallback_reasons.append(f"DeepFilterNet3:{fallback_reason}")
-        else:
+        elif not _used_chunked_path:
             enhanced = apply_spectral_gating(
                 raw_audio,
                 BASELINE_SAMPLE_RATE,
@@ -247,8 +504,9 @@ def enhance_voice(
         else:
             audit_log.append(f"{tier_used} denoising completed via {runtime}.")
 
-        output_sample_rate = BASELINE_SAMPLE_RATE
-        if execution_mode == "file_offline":
+        if not _used_chunked_path:
+            output_sample_rate = BASELINE_SAMPLE_RATE
+        if execution_mode == "file_offline" and not _used_chunked_path:
             step_started = time.perf_counter()
             enhanced = apply_parametric_eq(
                 enhanced,
@@ -371,7 +629,7 @@ def enhance_voice(
             audit_log.append(
                 "Applied EBU R128 normalization, tanh saturation, and -0.5 dBFS true-peak limiting."
             )
-        else:
+        elif not _used_chunked_path:
             step_started = time.perf_counter()
             enhanced = apply_true_peak_limiter(
                 enhanced,

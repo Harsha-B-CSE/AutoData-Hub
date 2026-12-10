@@ -153,9 +153,13 @@ class _SecurityVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        # Block __globals__, __code__, __closure__ attribute access
-        dangerous_attrs = {"__globals__", "__code__", "__closure__", "__builtins__",
-                           "__class__", "__subclasses__", "__import__"}
+        # Block __globals__, __code__, __closure__ and MRO/loader gadget attributes
+        dangerous_attrs = {
+            "__globals__", "__code__", "__closure__", "__builtins__",
+            "__class__", "__subclasses__", "__import__",
+            "__mro__", "__base__", "__bases__", "__dict__",
+            "__loader__", "__spec__", "__reduce__", "__reduce_ex__",
+        }
         if node.attr in dangerous_attrs:
             self.violations.append(
                 f"Line {node.lineno}: Blocked dangerous attribute access '.{node.attr}'."

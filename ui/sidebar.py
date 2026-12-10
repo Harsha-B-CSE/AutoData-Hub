@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 from html import escape
+from pathlib import Path
 from typing import Callable, Optional
 import streamlit as st
 import pandas as pd
@@ -86,6 +87,7 @@ def _clear_workspace_data() -> None:
     st.session_state["audit_logs"] = []
     st.session_state["active_version"] = None
     st.session_state["current_filename"] = None
+    st.session_state.pop("replay_text_options", None)
     st.session_state["privacy_session_salt"] = None
     st.session_state["pipeline_ran"] = False
     st.session_state["image_dataset"] = None
@@ -438,14 +440,20 @@ def render_sidebar_ingestion(
                 ):
                     with st.spinner(f"Ingesting {uploaded.name}..."):
                         try:
-                            from core.ingestion_engine import ingest_dataset
+                            from core.ingestion_engine import detect_delimiter, detect_encoding, ingest_dataset
 
+                            text_options = {}
+                            if Path(uploaded.name).suffix.lower() in {".csv", ".tsv", ".txt"}:
+                                encoding = detect_encoding(uploaded)
+                                text_options = {"encoding": encoding, "delimiter": detect_delimiter(uploaded, encoding)}
                             df_raw = ingest_dataset(
                                 uploaded,
                                 sanitize=True,
                                 parse_dates=True,
+                                **text_options,
                             )
                             _activate_raw_dataset(df_raw, uploaded.name)
+                            st.session_state["replay_text_options"] = text_options
                             st.session_state["processed_upload_fingerprint"] = (
                                 upload_identity
                             )

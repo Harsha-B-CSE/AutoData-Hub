@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, CheckCircle2, AlertOctagon, Clock, Cpu, HardDrive } from 'lucide-react';
-import { api } from '../services/api';
 
-export default function ProgressTracker({ jobId, onJobCompleted }) {
+export default function ProgressTracker({ api, jobId, onJobCompleted }) {
   const [job, setJob] = useState(null);
   const [benchmarks, setBenchmarks] = useState([]);
   const [error, setError] = useState(null);
@@ -15,6 +14,7 @@ export default function ProgressTracker({ jobId, onJobCompleted }) {
     const poll = async () => {
       try {
         const data = await api.getJobStatus(jobId);
+        setError(null);
         setJob(data);
 
         // Fetch benchmarks
@@ -29,7 +29,7 @@ export default function ProgressTracker({ jobId, onJobCompleted }) {
           setError(data.error_message || 'Processing pipeline failed');
         }
       } catch (err) {
-        console.error(err);
+        setError(err.message);
       }
     };
 
@@ -43,7 +43,7 @@ export default function ProgressTracker({ jobId, onJobCompleted }) {
     return (
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 text-center text-slate-400">
         <Loader2 className="w-6 h-6 animate-spin mx-auto text-brand-500 mb-2" />
-        <p className="text-xs">Initializing Job Orchestrator...</p>
+        <p className="text-xs">{error || 'Initializing Job Orchestrator...'}</p>
       </div>
     );
   }

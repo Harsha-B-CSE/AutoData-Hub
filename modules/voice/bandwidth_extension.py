@@ -7,6 +7,8 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 from typing import Any, Dict
 
@@ -32,6 +34,15 @@ _MPSENET_HF_WEIGHTS = "model.safetensors"
 _MPSENET_HF_CONFIG = "config.json"
 _MPSENET_HF_BASE = "https://huggingface.co"
 
+_MIN_WEIGHT_BYTES = 100_000
+
+# Chunked processing thresholds for long audio files.  Audio exceeding
+# _BWE_CHUNK_THRESHOLD_SAMPLES is processed in bounded chunks with overlap-add /
+# crossfade so peak memory stays bounded for 10+ minute 48 kHz files.
+_BWE_CHUNK_THRESHOLD_SAMPLES = 1_440_000  # ~30 s at 48 kHz / ~90 s at 16 kHz
+_BWE_CHUNK_SIZE_SAMPLES = 240_000         # ~15 s at 16 kHz -> 720k at 48 kHz (~23 MiB STFT)
+_BWE_CHUNK_OVERLAP_SAMPLES = 8_000        # ~0.5 s at 16 kHz
+
 
 def apply_high_freq_reconstruction(
     audio_signal: np.ndarray,
@@ -52,6 +63,11 @@ def apply_high_freq_reconstruction(
     audio = downmix_to_mono(audio_signal)
     if target_sr <= sr_in or audio.size == 0:
         return resample_audio(audio, sr_in, target_sr)
+
+    # Chunked processing for long audio: bounded STFT/IFFT windows keep peak
+    # memory flat even for 10+ minute 48 kHz files.
+    if audio.size > _BWE_CHUNK_THRESHOLD_SAMPLES:
+        return _bwe_reconstruct_chunked(audio, sr_in, target_sr)
 
     upsampled = resample_audio(audio, sr_in, target_sr)
     if upsampled.size < 64 or not np.any(upsampled):
@@ -120,12 +136,134 @@ def apply_high_freq_reconstruction(
     if extended.size < upsampled.size:
         extended = np.pad(extended, (0, upsampled.size - extended.size))
 
-    source_rms = float(np.sqrt(np.mean(np.square(upsampled, dtype=np.float64))))
-    result_rms = float(np.sqrt(np.mean(np.square(extended, dtype=np.float64))))
+    source_rms = float(np.sqrt(np.mean(np.square(upsampled, dtype=np.float32))))
+    result_rms = float(np.sqrt(np.mean(np.square(extended, dtype=np.float32))))
     maximum_rms = source_rms * 1.15
     if result_rms > maximum_rms > 0:
         extended *= maximum_rms / result_rms
     return extended.astype(np.float32, copy=False)
+
+
+def _bwe_crossfade(previous: np.ndarray, current: np.ndarray, overlap: int) -> np.ndarray:
+    """Crossfade previous tail into current head at the output sample rate."""
+    if previous.size == 0:
+        return current.copy()
+    if current.size == 0 or overlap <= 0:
+        return np.concatenate((previous, current)).astype(np.float32, copy=False)
+    overlap = min(overlap, previous.size, current.size)
+    fade_out = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
+    fade_in = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
+    tail = previous[-overlap:].astype(np.float32, copy=False) * fade_out
+    head = current[:overlap].astype(np.float32, copy=False) * fade_in
+    blended = tail + head
+    result = np.empty(previous.size + current.size - overlap, dtype=np.float32)
+    result[: previous.size - overlap] = previous[: previous.size - overlap]
+    result[previous.size - overlap : previous.size - overlap + overlap] = blended
+    result[previous.size - overlap + overlap :] = current[overlap:]
+    return result
+
+
+def _bwe_process_single(upsampled: np.ndarray, sr_in: int, target_sr: int) -> np.ndarray:
+    """Run BWE harmonic reconstruction on a single upsampled chunk."""
+    if upsampled.size < 64 or not np.any(upsampled):
+        return upsampled
+
+    nperseg = min(2_048, max(64, 2 ** int(np.floor(np.log2(upsampled.size)))))
+    noverlap = min((3 * nperseg) // 4, nperseg - 1)
+    frequencies, _, spectrum = stft(
+        upsampled,
+        fs=target_sr,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        boundary="zeros",
+        padded=True,
+    )
+    reconstructed = spectrum.copy()
+    source_nyquist = sr_in / 2.0
+    crossover_start = source_nyquist * 0.90
+    high_indices = np.flatnonzero(frequencies > crossover_start)
+    if high_indices.size:
+        high_frequencies = frequencies[high_indices]
+        harmonic_order = np.where(high_frequencies <= 2.0 * source_nyquist, 2, 3)
+        source_frequencies = high_frequencies / harmonic_order
+        source_indices = np.searchsorted(frequencies, source_frequencies)
+        source_indices = np.clip(source_indices, 0, len(frequencies) - 1)
+        source_bins = spectrum[source_indices, :]
+
+        source_magnitude = np.abs(source_bins)
+        source_phase = np.angle(source_bins)
+        phase_aligned = source_magnitude * np.exp(
+            1j * source_phase * harmonic_order[:, np.newaxis]
+        )
+        crossover = np.clip(
+            (high_frequencies - crossover_start)
+            / max(source_nyquist - crossover_start, 1.0),
+            0.0,
+            1.0,
+        )
+        spectral_decay = np.exp(
+            -1.7
+            * np.maximum(high_frequencies - source_nyquist, 0.0)
+            / max(source_nyquist, 1.0)
+        )
+        harmonic_gain = 0.16 / harmonic_order
+        weight = crossover * spectral_decay * harmonic_gain
+        generated = phase_aligned * weight[:, np.newaxis]
+
+        existing = reconstructed[high_indices, :]
+        missing_ratio = np.clip(
+            1.0 - np.abs(existing) / (np.abs(generated) + 1e-9), 0.0, 1.0
+        )
+        reconstructed[high_indices, :] = existing + generated * missing_ratio
+
+    _, extended = istft(
+        reconstructed,
+        fs=target_sr,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        input_onesided=True,
+        boundary=True,
+    )
+    extended = np.asarray(extended[: upsampled.size], dtype=np.float32)
+    if extended.size < upsampled.size:
+        extended = np.pad(extended, (0, upsampled.size - extended.size))
+
+    source_rms = float(np.sqrt(np.mean(np.square(upsampled, dtype=np.float32))))
+    result_rms = float(np.sqrt(np.mean(np.square(extended, dtype=np.float32))))
+    maximum_rms = source_rms * 1.15
+    if result_rms > maximum_rms > 0:
+        extended *= maximum_rms / result_rms
+    return extended.astype(np.float32, copy=False)
+
+
+def _bwe_reconstruct_chunked(audio: np.ndarray, sr_in: int, target_sr: int) -> np.ndarray:
+    """Process long audio in bounded chunks with crossfade at the output rate.
+
+    Keeps peak STFT/IFFT memory bounded for 10+ minute 48 kHz files.
+    """
+    chunk_size = _BWE_CHUNK_SIZE_SAMPLES
+    overlap_in = _BWE_CHUNK_OVERLAP_SAMPLES
+    step = chunk_size - overlap_in
+    overlap_out = max(1, overlap_in * target_sr // sr_in)
+
+    chunks: list[np.ndarray] = []
+    start = 0
+    while start < audio.size:
+        end = min(start + chunk_size, audio.size)
+        chunk = audio[start:end]
+        upsampled = resample_audio(chunk, sr_in, target_sr)
+        extended = _bwe_process_single(upsampled, sr_in, target_sr)
+        chunks.append(extended)
+        if end >= audio.size:
+            break
+        start += step
+
+    combined = chunks[0]
+    for i in range(1, len(chunks)):
+        combined = _bwe_crossfade(combined, chunks[i], overlap_out)
+    return combined
 
 
 def _resolve_bandwidth_model(device_ctx: dict[str, Any]) -> Path | None:
@@ -161,6 +299,52 @@ def _resolve_bandwidth_model(device_ctx: dict[str, Any]) -> Path | None:
         if match is not None:
             return match
     return None
+
+
+def ensure_voice_weights(auto_download: bool = False) -> Dict[str, Any]:
+    """Check MP-SENet weight availability; optionally auto-download.
+
+    Returns a dict with ``weights_available``, ``model_path``, and ``status``.
+    When ``auto_download`` is True and weights are missing, attempts to provision
+    via ``python -m utils.setup_voice_models`` (subprocess).  Never raises —
+    callers degrade to Tier-1 harmonic fallback.
+    """
+    result: Dict[str, Any] = {
+        "weights_available": False,
+        "model_path": None,
+        "status": "weights_missing",
+        "download_command": "python -m utils.setup_voice_models",
+    }
+    try:
+        resolved = _resolve_bandwidth_model({})
+        if resolved is not None and resolved.is_file() and resolved.stat().st_size > _MIN_WEIGHT_BYTES:
+            result["weights_available"] = True
+            result["model_path"] = str(resolved)
+            result["status"] = "cached"
+            return result
+    except OSError:
+        pass
+
+    if auto_download:
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "utils.setup_voice_models"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except Exception:
+            pass
+        try:
+            resolved = _resolve_bandwidth_model({})
+            if resolved is not None and resolved.is_file() and resolved.stat().st_size > _MIN_WEIGHT_BYTES:
+                result["weights_available"] = True
+                result["model_path"] = str(resolved)
+                result["status"] = "downloaded"
+        except OSError:
+            pass
+
+    return result
 
 
 def get_bandwidth_model_status(device_ctx: dict | None = None) -> Dict[str, Any]:

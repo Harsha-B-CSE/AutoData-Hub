@@ -15,8 +15,8 @@ _EPSILON = 1e-10
 
 
 def _aligned_pair(first: np.ndarray, second: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    left = downmix_to_mono(first).astype(np.float64, copy=False)
-    right = downmix_to_mono(second).astype(np.float64, copy=False)
+    left = downmix_to_mono(first).astype(np.float32, copy=False)
+    right = downmix_to_mono(second).astype(np.float32, copy=False)
     length = min(left.size, right.size)
     if length == 0:
         return np.zeros(1, dtype=np.float64), np.zeros(1, dtype=np.float64)
@@ -27,8 +27,8 @@ def compute_snr_db(signal: np.ndarray, noise: np.ndarray) -> float:
     """Compute energy SNR in decibels with epsilon-stabilized powers."""
 
     clean, residual = _aligned_pair(signal, noise)
-    signal_power = float(np.mean(np.square(clean, dtype=np.float64)))
-    noise_power = float(np.mean(np.square(residual, dtype=np.float64)))
+    signal_power = float(np.mean(np.square(clean, dtype=np.float32)))
+    noise_power = float(np.mean(np.square(residual, dtype=np.float32)))
     ratio = max(signal_power, _EPSILON) / max(noise_power, _EPSILON)
     return float(10.0 * np.log10(ratio))
 
@@ -37,8 +37,8 @@ def compute_sisdr(reference: np.ndarray, estimation: np.ndarray) -> float:
     """Compute scale-invariant SDR after mandatory zero-mean centering."""
 
     target, estimate = _aligned_pair(reference, estimation)
-    target = target - float(np.mean(target))
-    estimate = estimate - float(np.mean(estimate))
+    target = target - np.float32(np.mean(target, dtype=np.float32))
+    estimate = estimate - np.float32(np.mean(estimate, dtype=np.float32))
     target_energy = max(float(np.dot(target, target)), _EPSILON)
     scale = float(np.dot(estimate, target)) / target_energy
     projected = scale * target
@@ -68,7 +68,7 @@ def _estimate_clean_reference(audio_signal: np.ndarray) -> tuple[np.ndarray, np.
         boundary="zeros",
         padded=True,
     )
-    power = np.square(np.abs(spectrum), dtype=np.float64)
+    power = np.square(np.abs(spectrum), dtype=np.float32)
     noise_power = np.quantile(power, 0.20, axis=1, keepdims=True)
     speech_probability = np.maximum(power - noise_power, 0.0) / (
         power + _EPSILON
@@ -123,8 +123,8 @@ def _native_stoi(
 
 def _stoi_surrogate(reference: np.ndarray, degraded: np.ndarray) -> float:
     reference, degraded = _aligned_pair(reference, degraded)
-    reference = reference - float(np.mean(reference))
-    degraded = degraded - float(np.mean(degraded))
+    reference = reference - np.float32(np.mean(reference, dtype=np.float32))
+    degraded = degraded - np.float32(np.mean(degraded, dtype=np.float32))
     denominator = float(np.linalg.norm(reference) * np.linalg.norm(degraded))
     if denominator <= _EPSILON:
         return 1.0 if np.allclose(reference, degraded) else 0.0
@@ -149,7 +149,7 @@ def evaluate_audio_telemetry(
         raise ValueError("sample_rate must be positive.")
     audio = downmix_to_mono(audio_signal)
     centered_audio = (
-        audio - float(np.mean(audio, dtype=np.float64))
+        audio - np.float32(np.mean(audio, dtype=np.float32))
         if audio.size
         else audio.copy()
     ).astype(np.float32, copy=False)
@@ -173,7 +173,7 @@ def evaluate_audio_telemetry(
         stoi_index = _stoi_surrogate(clean_estimate, centered_audio)
         stoi_method = "stoi_correlation_surrogate"
 
-    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) if audio.size else 0.0
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float32)))) if audio.size else 0.0
     rms_dbfs = float(20.0 * np.log10(max(rms, 1e-12)))
     peak_amplitude = float(np.max(np.abs(audio))) if audio.size else 0.0
     crest_factor_db = (

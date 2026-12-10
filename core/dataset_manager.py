@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import datetime
 import hashlib
+import json
 import ntpath
 import os
 from pathlib import Path, PureWindowsPath
@@ -82,6 +83,54 @@ class DeliverableArtifact:
 
 
 # ---------------------------------------------------------------------------
+# Path Security Helper
+# ---------------------------------------------------------------------------
+
+def _resolve_safe_child(
+    base_dir: Path,
+    filename: str,
+    *,
+    allow_upload_prefix: bool = False,
+) -> Path:
+    """Resolve *filename* strictly inside *base_dir*, blocking traversal and symlinks."""
+    if not isinstance(filename, str) or not filename or "\x00" in filename:
+        raise ValueError("Path traversal security violation")
+
+    client_path = PureWindowsPath(filename)  # Accept both slash styles on any OS.
+    if not allow_upload_prefix and ("/" in filename or "\\" in filename):
+        raise ValueError("Path traversal security violation")
+
+    safe_name = Path(client_path.as_posix()).name
+    reserved = (
+        ntpath.isreserved(safe_name)
+        if hasattr(ntpath, "isreserved")
+        else PureWindowsPath(safe_name).is_reserved()
+    )
+    if (
+        not safe_name
+        or safe_name in (".", "..")
+        or client_path.anchor
+        or ".." in client_path.parts
+        or reserved
+        or ":" in safe_name
+        or safe_name.endswith((" ", "."))
+    ):
+        raise ValueError("Path traversal security violation")
+
+    base_dir.mkdir(parents=True, exist_ok=True)
+    resolved_base = base_dir.resolve()
+    if resolved_base.is_symlink():
+        raise ValueError("Path traversal security violation")
+    candidate = resolved_base / safe_name
+    if candidate.is_symlink():
+        raise ValueError("Path traversal security violation")
+    target = candidate.resolve()
+    if resolved_base not in target.parents or target != candidate:
+        raise ValueError("Path traversal security violation")
+    return target
+
+
+# ---------------------------------------------------------------------------
 # 4-Tier Dataset Manager
 # ---------------------------------------------------------------------------
 
@@ -110,10 +159,37 @@ class DatasetManager:
         self._versions: Dict[str, pd.DataFrame] = {}
         self._version_meta: Dict[str, DatasetVersionInfo] = {}
         self._active_version_id: Optional[str] = None
+        self._version_counter: int = 0
 
     # -----------------------------------------------------------------------
     # Tier 1: In-Memory Versioning (1-Click Rollback)
     # -----------------------------------------------------------------------
+
+    @property
+    def active_version(self) -> Optional[str]:
+        """Return currently active version ID, or None if uninitialized."""
+        return self._active_version_id
+
+    @active_version.setter
+    def active_version(self, version_id: Optional[str]) -> None:
+        if version_id is None:
+            self._active_version_id = None
+            return
+        if not isinstance(version_id, str) or not version_id.strip():
+            raise ValueError("active_version must be a non-empty string.")
+        if version_id not in self._versions:
+            raise KeyError(f"Dataset version '{version_id}' not found in in-memory storage.")
+        self._active_version_id = version_id
+
+    def require_active_version(self) -> str:
+        """Validate that an active version is set and registered."""
+        if self._active_version_id is None:
+            raise ValueError("No active dataset version currently registered.")
+        if self._active_version_id not in self._versions:
+            raise KeyError(
+                f"Active dataset version '{self._active_version_id}' does not exist."
+            )
+        return self._active_version_id
 
     def register_version(
         self,
@@ -129,10 +205,15 @@ class DatasetManager:
         """
         if df is None:
             raise ValueError("Cannot register None as a dataset version.")
+        if not isinstance(version_id, str) or not version_id.strip():
+            raise ValueError("version_id must be a non-empty string.")
 
         # Deep clone to prevent external mutations from altering the version ledger
         df_copy = df.copy(deep=True)
         mem_bytes = int(df_copy.memory_usage(deep=True).sum()) if len(df_copy) > 0 else 0
+        self._version_counter += 1
+        meta_payload = dict(metadata) if metadata else {}
+        meta_payload["sequence_number"] = self._version_counter
 
         info = DatasetVersionInfo(
             version_id=version_id,
@@ -141,7 +222,7 @@ class DatasetManager:
             column_count=int(len(df_copy.columns)),
             memory_bytes=mem_bytes,
             description=description,
-            metadata=dict(metadata) if metadata else {},
+            metadata=meta_payload,
         )
 
         self._versions[version_id] = df_copy
@@ -151,6 +232,38 @@ class DatasetManager:
             self._active_version_id = version_id
 
         return info
+
+    def create_version(
+        self,
+        df: pd.DataFrame,
+        version_id: Optional[str] = None,
+        description: str = "",
+        set_active: bool = True,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> DatasetVersionInfo:
+        """Create a new collision-free monotonic dataset version without overwriting existing snapshots."""
+        if df is None:
+            raise ValueError("Cannot create version from None DataFrame.")
+        if version_id is None:
+            candidate_num = self._version_counter + 1
+            while f"v{candidate_num}" in self._versions:
+                candidate_num += 1
+            target_id = f"v{candidate_num}"
+        else:
+            if not isinstance(version_id, str) or not version_id.strip():
+                raise ValueError("version_id must be a non-empty string.")
+            target_id = version_id
+            if target_id in self._versions:
+                raise ValueError(
+                    f"Version '{target_id}' already exists; refusing to overwrite immutable snapshot."
+                )
+        return self.register_version(
+            target_id,
+            df,
+            description=description,
+            set_active=set_active,
+            metadata=metadata,
+        )
 
     def get_version(self, version_id: str) -> pd.DataFrame:
         """
@@ -162,20 +275,23 @@ class DatasetManager:
 
     def rollback_to(self, version_id: str) -> pd.DataFrame:
         """
-        1-Click rollback: sets the designated version as active and returns a copy.
+        1-Click rollback: sets the designated version as active and returns a deep copy.
         """
         if version_id not in self._versions:
             raise KeyError(f"Cannot rollback: version '{version_id}' does not exist.")
         self._active_version_id = version_id
         return self.get_version(version_id)
 
+    def rollback_version(self, version_id: str) -> pd.DataFrame:
+        """Alias for ``rollback_to`` preserving all existing snapshots immutably."""
+        return self.rollback_to(version_id)
+
     def get_active_version(self) -> Tuple[str, pd.DataFrame]:
         """
         Returns the active version identifier and a deep copy of its DataFrame.
         """
-        if self._active_version_id is None or self._active_version_id not in self._versions:
-            raise ValueError("No active dataset version currently registered.")
-        return self._active_version_id, self.get_version(self._active_version_id)
+        active_id = self.require_active_version()
+        return active_id, self.get_version(active_id)
 
     def get_active_version_id(self) -> Optional[str]:
         """Returns the identifier of the active version, if any."""
@@ -254,22 +370,11 @@ class DatasetManager:
 
     def get_scratch_file(self, filename: str) -> Path:
         """Strip benign upload folders; reject traversal, device names and redirected leaves."""
-        client_path = PureWindowsPath(filename)  # Accept both client separator styles on any host.
-        safe_name = Path(client_path.as_posix()).name
-        reserved = (ntpath.isreserved(safe_name) if hasattr(ntpath, "isreserved")
-                    else PureWindowsPath(safe_name).is_reserved())
-        if (not safe_name or client_path.anchor or ".." in client_path.parts or reserved
-                or ":" in safe_name or safe_name.endswith((" ", ".")) or "\x00" in filename):
-            raise ValueError("Path traversal security violation")
-
-        scratch_dir = self.get_scratch_dir().resolve()
-        candidate = scratch_dir / safe_name
-        if candidate.is_symlink():
-            raise ValueError("Path traversal security violation")
-        target = candidate.resolve()
-        if scratch_dir not in target.parents or target != candidate:
-            raise ValueError("Path traversal security violation")
-        return target
+        return _resolve_safe_child(
+            self.get_scratch_dir(),
+            filename,
+            allow_upload_prefix=True,
+        )
 
     def create_session_scratch(self, session_id: str) -> Path:
         """Creates an isolated scratch subdirectory for a given session."""
@@ -323,6 +428,30 @@ class DatasetManager:
                 hasher.update(chunk)
         return hasher.hexdigest()
 
+    def _record_deliverable_manifest(
+        self,
+        artifact: DeliverableArtifact,
+        active_version: str,
+    ) -> None:
+        """Record deliverable metadata and SHA-256 checksum into Tier-3 manifest.json."""
+        manifest_path = _resolve_safe_child(
+            self.get_output_dir(),
+            "deliverable_manifest.json",
+            allow_upload_prefix=False,
+        )
+        entries: List[Dict[str, Any]] = []
+        if manifest_path.is_file():
+            try:
+                loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    entries = loaded
+            except (json.JSONDecodeError, OSError):
+                entries = []
+        record = artifact.to_dict()
+        record["dataset_version"] = active_version
+        entries.append(record)
+        manifest_path.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
     def save_deliverable_dataset(
         self,
         df: pd.DataFrame,
@@ -338,7 +467,12 @@ class DatasetManager:
         if df is None:
             raise ValueError("Cannot export None DataFrame to deliverable.")
 
-        target_path = self.get_output_dir() / file_name
+        active_ver = self.require_active_version()
+        target_path = _resolve_safe_child(
+            self.get_output_dir(),
+            file_name,
+            allow_upload_prefix=False,
+        )
         fmt = format.lower().strip(".")
 
         if fmt == "csv":
@@ -353,17 +487,22 @@ class DatasetManager:
             df.to_csv(target_path, index=False, **kwargs)
 
         sha256 = self.compute_file_sha256(target_path)
+        if not self.verify_artifact_integrity(target_path, sha256):
+            raise RuntimeError("Artifact SHA-256 verification failed immediately after write.")
         size_bytes = target_path.stat().st_size
 
+        artifact_meta = dict(metadata) if metadata else {"rows": len(df), "cols": len(df.columns)}
+        artifact_meta["active_version"] = active_ver
         artifact = DeliverableArtifact(
             artifact_type="dataset",
-            file_name=file_name,
+            file_name=target_path.name,
             file_path=str(target_path),
             sha256_checksum=sha256,
             size_bytes=size_bytes,
             created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            metadata=dict(metadata) if metadata else {"rows": len(df), "cols": len(df.columns)},
+            metadata=artifact_meta,
         )
+        self._record_deliverable_manifest(artifact, active_ver)
         return artifact
 
     def save_deliverable_code(
@@ -375,21 +514,32 @@ class DatasetManager:
         """
         Exports generated standalone pipeline execution code to Tier 3 persistent storage.
         """
-        target_path = self.get_output_dir() / file_name
+        active_ver = self.require_active_version()
+        target_path = _resolve_safe_child(
+            self.get_output_dir(),
+            file_name,
+            allow_upload_prefix=False,
+        )
         target_path.write_text(code_str, encoding="utf-8")
 
         sha256 = self.compute_file_sha256(target_path)
+        if not self.verify_artifact_integrity(target_path, sha256):
+            raise RuntimeError("Artifact SHA-256 verification failed immediately after write.")
         size_bytes = target_path.stat().st_size
 
-        return DeliverableArtifact(
+        artifact_meta = dict(metadata) if metadata else {}
+        artifact_meta["active_version"] = active_ver
+        artifact = DeliverableArtifact(
             artifact_type="pipeline_code",
-            file_name=file_name,
+            file_name=target_path.name,
             file_path=str(target_path),
             sha256_checksum=sha256,
             size_bytes=size_bytes,
             created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            metadata=dict(metadata) if metadata else {},
+            metadata=artifact_meta,
         )
+        self._record_deliverable_manifest(artifact, active_ver)
+        return artifact
 
     def save_deliverable_report(
         self,
@@ -400,21 +550,32 @@ class DatasetManager:
         """
         Exports the ReportLab PDF audit report to Tier 3 persistent storage.
         """
-        target_path = self.get_output_dir() / file_name
+        active_ver = self.require_active_version()
+        target_path = _resolve_safe_child(
+            self.get_output_dir(),
+            file_name,
+            allow_upload_prefix=False,
+        )
         target_path.write_bytes(pdf_bytes)
 
         sha256 = self.compute_file_sha256(target_path)
+        if not self.verify_artifact_integrity(target_path, sha256):
+            raise RuntimeError("Artifact SHA-256 verification failed immediately after write.")
         size_bytes = target_path.stat().st_size
 
-        return DeliverableArtifact(
+        artifact_meta = dict(metadata) if metadata else {}
+        artifact_meta["active_version"] = active_ver
+        artifact = DeliverableArtifact(
             artifact_type="audit_report",
-            file_name=file_name,
+            file_name=target_path.name,
             file_path=str(target_path),
             sha256_checksum=sha256,
             size_bytes=size_bytes,
             created_at=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            metadata=dict(metadata) if metadata else {},
+            metadata=artifact_meta,
         )
+        self._record_deliverable_manifest(artifact, active_ver)
+        return artifact
 
     def verify_artifact_integrity(
         self,

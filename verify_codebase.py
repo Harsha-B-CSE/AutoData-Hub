@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 from pathlib import Path
 import sys
@@ -109,12 +110,30 @@ def _check_math_and_baselines() -> None:
     assert graded.shape == f_red.shape
 
 
+def _check_framework_boundary() -> None:
+    presentation = ("streamlit", "streamlit_webrtc", "fastapi", "ui", "backend.api")
+    for pkg_root in (ROOT / "core", ROOT / "modules"):
+        for py_file in pkg_root.rglob("*.py"):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+                else:
+                    continue
+                for name in names:
+                    assert not any(name == p or name.startswith(p + ".") for p in presentation), (
+                        f"Framework leakage: {py_file.relative_to(ROOT)}:{node.lineno} imports {name}"
+                    )
+
+
 def _check_hardware_and_ux_headers() -> None:
     import modules.image.gpu_manager as gpu_manager
     import ui.utils_ux as utils_ux
 
     gpu_src = inspect.getsource(gpu_manager)
-    assert "@st.cache_resource" in gpu_src
+    assert "_bounded_resource_cache" in gpu_src
     assert "get_cached_hardware_context" in gpu_src
     assert "torch.cuda.is_available()" in gpu_src
     assert "get_available_providers()" in gpu_src
@@ -148,19 +167,84 @@ def _check_hardware_and_ux_headers() -> None:
         assert "render_tab_guidance_header(" in text, f"UX header missing in {rel}"
 
 
+def _check_storage_path_traversal_guards() -> None:
+    import tempfile
+
+    from core.dataset_manager import DatasetManager, _resolve_safe_child
+
+    assert callable(_resolve_safe_child)
+    with tempfile.TemporaryDirectory() as tmp:
+        mgr = DatasetManager(scratch_dir=Path(tmp) / "scratch", output_dir=Path(tmp) / "out")
+        sample_df = pd.DataFrame({"x": [1, 2]})
+        mgr.create_version(sample_df, version_id="v0_raw")
+        for bad_name in ("../escape.txt", "../../secret.csv", "/abs/path.txt", "a\\..\\b.txt"):
+            for fn in (
+                lambda name=bad_name: mgr.get_scratch_file(name),
+                lambda name=bad_name: mgr.save_scratch_file(name, b"data"),
+                lambda name=bad_name: mgr.save_deliverable_dataset(sample_df, file_name=name, format="csv"),
+                lambda name=bad_name: mgr.save_deliverable_code("x = 1\n", file_name=name),
+                lambda name=bad_name: mgr.save_deliverable_report(b"%PDF-1.4", file_name=name),
+            ):
+                try:
+                    fn()
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"Expected ValueError for traversal filename: {bad_name!r}")
+
+
 def _check_model_registry_and_fallbacks() -> None:
     import os
     import tempfile
 
-    from core.model_registry import ExecutionTier, ModelRegistry
+    from core.model_registry import ExecutionTier, ModelMeta, ModelRegistry
     from modules.image.neural_restoration import run_neural_restoration
     from modules.voice.denoiser_sota import apply_deepfilternet3_sota
 
-    for key in ("deepfilternet3", "mp_senet", "nafnet", "restormer", "darkir", "real-esrgan", "unknown"):
+    iso = ModelRegistry.check_onnxruntime_isolation()
+    assert iso["isolated"] is True and iso["conflict"] is False, (
+        f"Mixed ORT packages detected: {iso['installed_packages']}"
+    )
+
+    cache_root = Path.home() / ".cache"
+    for key, meta in ModelRegistry.REGISTRY.items():
+        assert meta.local_path.as_posix().startswith("storage/models/"), (
+            f"Unexpected local_path root for {key}: {meta.local_path}"
+        )
+        assert cache_root in meta.user_cache_dir.parents or meta.user_cache_dir == cache_root, (
+            f"Unexpected user_cache_dir root for {key}: {meta.user_cache_dir}"
+        )
         tier = ModelRegistry.resolve_tier(key)
         assert isinstance(tier, ExecutionTier)
 
+    assert ModelRegistry.resolve_tier("unknown") is ExecutionTier.CLASSICAL_FALLBACK
     assert (ROOT / "utils/setup_models.py").is_file()
+
+    # Verify dual-path lookup + non-zero file size guard cleanly
+    with tempfile.TemporaryDirectory() as tmp_reg:
+        tmp_path = Path(tmp_reg)
+        probe_local = tmp_path / "storage" / "models" / "vision" / "probe.onnx"
+        probe_cache = tmp_path / "cache"
+        probe_local.parent.mkdir(parents=True)
+        probe_cache.mkdir(parents=True)
+        probe_local.write_bytes(b"")  # 0-byte local must NOT count
+        (probe_cache / "empty.onnx").write_bytes(b"")  # 0-byte cache must NOT count
+
+        ModelRegistry.REGISTRY["_verify_dual_probe"] = ModelMeta(
+            name="_verify_dual_probe",
+            modality="vision",
+            local_path=probe_local,
+            user_cache_dir=probe_cache,
+            pkg_name="onnxruntime",
+            description="Dual-path verification probe",
+        )
+        try:
+            assert ModelRegistry.resolve_tier("_verify_dual_probe") is ExecutionTier.CLASSICAL_FALLBACK
+            (probe_cache / "valid.onnx").write_bytes(b"weights")
+            assert ModelRegistry.resolve_tier("_verify_dual_probe") is ExecutionTier.SOTA_NEURAL
+            assert ModelRegistry.resolve_weight_path("_verify_dual_probe") == probe_cache / "valid.onnx"
+        finally:
+            ModelRegistry.REGISTRY.pop("_verify_dual_probe", None)
 
     # Fallback cascades must operate without crashing when model directories are empty
     with tempfile.TemporaryDirectory() as tmp:
@@ -185,6 +269,8 @@ def _check_model_registry_and_fallbacks() -> None:
 
 def main() -> None:
     _check_directory_integrity()
+    _check_framework_boundary()
+    _check_storage_path_traversal_guards()
     _check_math_and_baselines()
     _check_hardware_and_ux_headers()
     _check_model_registry_and_fallbacks()

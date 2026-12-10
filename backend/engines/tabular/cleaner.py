@@ -3,6 +3,8 @@ from typing import List, Optional, Tuple, Dict, Any
 import pandas as pd
 import numpy as np
 
+from core.ingestion_engine import parse_mixed_dates, sanitize_strings_vectorized
+
 def remove_duplicates(
     df: pd.DataFrame,
     subset: Optional[List[str]] = None,
@@ -97,12 +99,16 @@ def infer_and_correct_types(
     convert_datetime: bool = True,
 ) -> pd.DataFrame:
     """
-    Heuristically corrects misclassified types:
+    Heuristically corrects misclassified types, delegating currency/sentinel
+    sanitization and mixed-date parsing to ``core.ingestion_engine``:
     - stringified booleans ('true'/'false', 'yes'/'no', '1'/'0', 't'/'f')
     - numeric fields with currency symbols ($ € £ ¥), commas, percent signs
-    - ISO-8601 or standard datetimes
+    - ISO-8601 or mixed datetimes
     """
-    res_df = df.copy()
+    res_df = sanitize_strings_vectorized(
+        df,
+        strip_currency_pct=convert_currency,
+    ) if convert_currency else df.copy(deep=True)
     bool_true_set = {"true", "yes", "t", "1", "y"}
     bool_false_set = {"false", "no", "f", "0", "n"}
 
@@ -111,7 +117,6 @@ def infer_and_correct_types(
         if len(series_clean) == 0:
             continue
 
-        # 1. Check Booleans
         if convert_booleans:
             unique_vals = set(series_clean.unique())
             if unique_vals.issubset(bool_true_set | bool_false_set) and len(unique_vals) > 0:
@@ -120,31 +125,8 @@ def infer_and_correct_types(
                 res_df[col] = res_df[col].astype(str).str.strip().str.lower().map(bool_map)
                 continue
 
-        # 2. Check Currency / Numbers with symbols
-        if convert_currency:
-            # Check if strings look like $1,234.56 or 45% or €500
-            sample_clean = series_clean.str.replace(r"[$€£¥,%\s]", "", regex=True)
-            # Try numeric conversion
-            numeric_conv = pd.to_numeric(sample_clean, errors="coerce")
-            if numeric_conv.notna().mean() >= 0.85: # 85%+ matched
-                res_df[col] = pd.to_numeric(
-                    res_df[col].astype(str).str.replace(r"[$€£¥,%\s]", "", regex=True),
-                    errors="coerce"
-                )
-                continue
-
-        # 3. Check Datetime
-        if convert_datetime:
-            # Only test if string has typical date separators - or /
-            has_date_format = series_clean.str.contains(r"[-/:]", regex=True).mean() >= 0.8
-            if has_date_format:
-                try:
-                    dt_series = pd.to_datetime(res_df[col], errors="coerce", format="ISO8601")
-                    if dt_series.notna().mean() >= 0.85:
-                        res_df[col] = dt_series
-                        continue
-                except Exception:
-                    pass
+    if convert_datetime:
+        res_df = parse_mixed_dates(res_df)
 
     return res_df
 

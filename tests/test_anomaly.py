@@ -152,3 +152,82 @@ def test_single_detector_adapts_consensus_and_replay_is_standalone():
         replay[columns],
         transform.transformed_df[columns],
     )
+
+
+def test_rank_calibration_resists_extreme_outlier_compression():
+    base = np.column_stack([np.linspace(0.0, 1.0, 50), np.linspace(0.0, 1.0, 50)])
+    spiked = base.copy()
+    spiked[-1, :] = 1e9
+
+    _, base_scores, _ = calibrate_ensemble_scores(base)
+    _, spiked_scores, _ = calibrate_ensemble_scores(spiked)
+
+    # Rank-based quantile mapping keeps the non-extreme ordering intact
+    # rather than compressing normal scores to ~0 under an extreme 1e9 spike.
+    assert np.isclose(base_scores[25], spiked_scores[25], atol=1e-9)
+    assert spiked_scores[25] > 0.45
+    assert spiked_scores[-1] == pytest.approx(1.0)
+
+
+def test_small_sample_n_lt_100_uses_univariate_iqr_fallback():
+    rng = np.random.default_rng(7)
+    normal = rng.normal(0.0, 1.0, size=(38, 2))
+    outliers = np.array([[25.0, -22.0], [-30.0, 28.0]])
+    frame = pd.DataFrame(np.vstack([normal, outliers]), columns=["x", "y"])
+
+    transform, result = detect_anomalies(frame)
+    output = transform.transformed_df
+
+    assert result.metrics["small_sample_fallback"] is True
+    assert result.metrics["active_algorithms"] == ["univariate_iqr"]
+    assert output.loc[38:, "anomaly_flag"].eq(1).all()
+    validate_code(transform.applied_actions[0].code_snippet)
+
+    replay = frame.copy(deep=True)
+    exec(transform.applied_actions[0].code_snippet, {"df": replay, "pd": pd, "np": np})
+    cols = ["anomaly_flag", "anomaly_score_ensemble", "anomaly_vote_count", "anomaly_univariate_iqr"]
+    pd.testing.assert_frame_equal(replay[cols], output[cols])
+
+
+def test_labeled_synthetic_benchmark_precision_recall_f1():
+    rng = np.random.default_rng(123)
+    inliers = rng.normal(0.0, 1.0, size=(240, 4))
+    outliers = rng.normal(8.0, 0.5, size=(15, 4))
+    y_true = np.array([0] * len(inliers) + [1] * len(outliers), dtype=int)
+    frame = pd.DataFrame(
+        np.vstack([inliers, outliers]),
+        columns=["f1", "f2", "f3", "f4"],
+    )
+
+    def _prf(y_pred: np.ndarray):
+        tp = int(((y_pred == 1) & (y_true == 1)).sum())
+        fp = int(((y_pred == 1) & (y_true == 0)).sum())
+        fn = int(((y_pred == 0) & (y_true == 1)).sum())
+        prec = tp / max(1, tp + fp)
+        rec = tp / max(1, tp + fn)
+        f1 = (2 * prec * rec) / max(1e-9, prec + rec)
+        return prec, rec, f1
+
+    ens_transform, ens_res = detect_anomalies(
+        frame,
+        generate_artifacts=False,
+    )
+    assert ens_res.metrics["required_votes"] == 2
+    ens_prec, ens_rec, ens_f1 = _prf(
+        ens_transform.transformed_df["anomaly_flag"].to_numpy()
+    )
+
+    indiv_f1s = []
+    for algo in ("isolation_forest", "lof", "one_class_svm"):
+        t, _ = detect_anomalies(
+            frame,
+            algorithms=[algo],
+            generate_artifacts=False,
+        )
+        _, _, algo_f1 = _prf(t.transformed_df["anomaly_flag"].to_numpy())
+        indiv_f1s.append(algo_f1)
+
+    assert ens_prec >= 0.75
+    assert ens_rec >= 0.85
+    assert ens_f1 >= 0.80
+    assert ens_f1 >= min(indiv_f1s)

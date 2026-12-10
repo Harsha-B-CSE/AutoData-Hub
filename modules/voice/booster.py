@@ -15,6 +15,17 @@ from modules.voice.audio_loader import downmix_to_mono
 
 _EPSILON = np.finfo(np.float64).eps
 
+# Chunked processing threshold for the true-peak limiter.  4x oversampling on
+# long audio creates large intermediate arrays; chunking keeps peak memory
+# bounded for 10+ minute 48 kHz files.
+_LIMITER_CHUNK_THRESHOLD_SAMPLES = 1_440_000  # ~30 s at 48 kHz
+_LIMITER_CHUNK_SIZE_SAMPLES = 240_000         # ~5 s at 48 kHz -> ~19 MiB per chunk
+_LIMITER_CHUNK_OVERLAP_SAMPLES = 48_000       # ~1 s at 48 kHz
+
+# True-peak metering also 4x oversamples; chunk it for long audio.
+_TRUE_PEAK_CHUNK_THRESHOLD_SAMPLES = 1_440_000
+_TRUE_PEAK_CHUNK_SIZE_SAMPLES = 480_000       # ~10 s at 48 kHz -> ~7.7 MiB oversampled
+
 
 def _highpass_sos(sample_rate: int, frequency: float, q: float) -> np.ndarray:
     omega = 2.0 * np.pi * min(frequency, sample_rate * 0.45) / sample_rate
@@ -70,7 +81,7 @@ def _high_shelf_sos(
 
 
 def _k_weight(audio_signal: np.ndarray, sample_rate: int) -> np.ndarray:
-    audio = downmix_to_mono(audio_signal).astype(np.float64, copy=False)
+    audio = downmix_to_mono(audio_signal).astype(np.float32, copy=False)
     if audio.size < 3:
         return audio
     # BS.1770 K-weighting: pre-filter shelf followed by the RLB high-pass.
@@ -144,12 +155,41 @@ def calculate_true_peak_dbfs(
     if audio.size == 0 or not np.any(audio):
         return -120.0
     factor = max(1, int(oversample_factor))
+
+    # Chunked processing for long audio: bound the 4x oversampled intermediate array.
+    if audio.size > _TRUE_PEAK_CHUNK_THRESHOLD_SAMPLES:
+        return _true_peak_dbfs_chunked(audio, factor)
+
     oversampled = (
-        resample_poly(audio, factor, 1, window=("kaiser", 8.6))
+        resample_poly(audio, factor, 1, window=("kaiser", 8.6)).astype(
+            np.float32, copy=False
+        )
         if factor > 1
         else audio
     )
     peak = float(np.max(np.abs(oversampled)))
+    return float(20.0 * np.log10(max(peak, 1e-12)))
+
+
+def _true_peak_dbfs_chunked(audio: np.ndarray, factor: int) -> float:
+    """Measure true peak in bounded chunks to keep oversampled memory bounded."""
+    chunk_size = _TRUE_PEAK_CHUNK_SIZE_SAMPLES
+    peak = 0.0
+    start = 0
+    while start < audio.size:
+        end = min(start + chunk_size, audio.size)
+        chunk = audio[start:end]
+        oversampled = (
+            resample_poly(chunk, factor, 1, window=("kaiser", 8.6)).astype(
+                np.float32, copy=False
+            )
+            if factor > 1
+            else chunk
+        )
+        chunk_peak = float(np.max(np.abs(oversampled)))
+        if chunk_peak > peak:
+            peak = chunk_peak
+        start = end
     return float(20.0 * np.log10(max(peak, 1e-12)))
 
 
@@ -177,15 +217,75 @@ def apply_true_peak_limiter(
     audio = downmix_to_mono(audio_signal)
     if audio.size == 0:
         return audio.copy()
+    ceiling = 10.0 ** (float(target_peak_dbfs) / 20.0)
+
+    if audio.size > _LIMITER_CHUNK_THRESHOLD_SAMPLES:
+        limited = _limiter_chunked(audio, sr, target_peak_dbfs, lookahead_ms)
+    else:
+        oversample_factor = 4
+        oversampled = resample_poly(
+            audio, oversample_factor, 1, window=("kaiser", 8.6)
+        ).astype(np.float32, copy=False)
+        lookahead = max(
+            1,
+            int(round(float(lookahead_ms) * sr * oversample_factor / 1_000.0)),
+        )
+        envelope = _future_peak_envelope(oversampled, lookahead)
+        required_gain = np.minimum(1.0, ceiling / (envelope + _EPSILON))
+        release_samples = max(1, int(round(0.050 * sr * oversample_factor)))
+        release_size = release_samples + 1
+        held_gain = minimum_filter1d(
+            required_gain,
+            size=release_size,
+            origin=(release_size - 1) // 2,
+            mode="nearest",
+        )
+        limited_oversampled = oversampled * np.minimum(required_gain, held_gain)
+        limited = resample_poly(
+            limited_oversampled,
+            1,
+            oversample_factor,
+            window=("kaiser", 8.6),
+        )
+        limited = np.asarray(limited[: audio.size], dtype=np.float32)
+        if limited.size < audio.size:
+            limited = np.pad(limited, (0, audio.size - limited.size))
+
+    measured_peak = 10.0 ** (
+        calculate_true_peak_dbfs(limited, sr) / 20.0
+    )
+    if measured_peak > ceiling:
+        limited *= ceiling / measured_peak
+    return np.clip(limited, -ceiling, ceiling).astype(np.float32, copy=False)
+
+
+def _limiter_crossfade(previous: np.ndarray, current: np.ndarray, overlap: int) -> np.ndarray:
+    """Crossfade previous tail into current head for the limiter."""
+    if previous.size == 0:
+        return current.copy()
+    if current.size == 0 or overlap <= 0:
+        return np.concatenate((previous, current)).astype(np.float32, copy=False)
+    overlap = min(overlap, previous.size, current.size)
+    fade_out = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
+    fade_in = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
+    tail = previous[-overlap:].astype(np.float32, copy=False) * fade_out
+    head = current[:overlap].astype(np.float32, copy=False) * fade_in
+    blended = tail + head
+    result = np.empty(previous.size + current.size - overlap, dtype=np.float32)
+    result[: previous.size - overlap] = previous[: previous.size - overlap]
+    result[previous.size - overlap : previous.size - overlap + overlap] = blended
+    result[previous.size - overlap + overlap :] = current[overlap:]
+    return result
+
+
+def _limiter_process_single(
+    audio: np.ndarray, sr: int, ceiling: float, lookahead: int
+) -> np.ndarray:
+    """Run the existing 4x oversampled limiter logic on a single chunk."""
     oversample_factor = 4
     oversampled = resample_poly(
         audio, oversample_factor, 1, window=("kaiser", 8.6)
-    ).astype(np.float64, copy=False)
-    ceiling = 10.0 ** (float(target_peak_dbfs) / 20.0)
-    lookahead = max(
-        1,
-        int(round(float(lookahead_ms) * sr * oversample_factor / 1_000.0)),
-    )
+    ).astype(np.float32, copy=False)
     envelope = _future_peak_envelope(oversampled, lookahead)
     required_gain = np.minimum(1.0, ceiling / (envelope + _EPSILON))
     release_samples = max(1, int(round(0.050 * sr * oversample_factor)))
@@ -206,13 +306,38 @@ def apply_true_peak_limiter(
     limited = np.asarray(limited[: audio.size], dtype=np.float32)
     if limited.size < audio.size:
         limited = np.pad(limited, (0, audio.size - limited.size))
+    return limited
 
-    measured_peak = 10.0 ** (
-        calculate_true_peak_dbfs(limited, sr) / 20.0
+
+def _limiter_chunked(
+    audio: np.ndarray, sr: int, target_peak_dbfs: float, lookahead_ms: float
+) -> np.ndarray:
+    """Process long audio in bounded chunks with crossfade for the limiter."""
+    chunk_size = _LIMITER_CHUNK_SIZE_SAMPLES
+    overlap = _LIMITER_CHUNK_OVERLAP_SAMPLES
+    step = chunk_size - overlap
+    oversample_factor = 4
+    ceiling = 10.0 ** (float(target_peak_dbfs) / 20.0)
+    lookahead = max(
+        1,
+        int(round(float(lookahead_ms) * sr * oversample_factor / 1_000.0)),
     )
-    if measured_peak > ceiling:
-        limited *= ceiling / measured_peak
-    return np.clip(limited, -ceiling, ceiling).astype(np.float32, copy=False)
+
+    chunks: list[np.ndarray] = []
+    start = 0
+    while start < audio.size:
+        end = min(start + chunk_size, audio.size)
+        chunk = audio[start:end]
+        limited = _limiter_process_single(chunk, sr, ceiling, lookahead)
+        chunks.append(limited)
+        if end >= audio.size:
+            break
+        start += step
+
+    combined = chunks[0]
+    for i in range(1, len(chunks)):
+        combined = _limiter_crossfade(combined, chunks[i], overlap)
+    return combined
 
 
 class StreamingTruePeakLimiter:
@@ -311,7 +436,7 @@ def analyze_audio_levels(
     sample_rate: int = 16_000,
 ) -> Dict[str, Any]:
     audio = downmix_to_mono(audio_signal)
-    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float64)))) if audio.size else 0.0
+    rms = float(np.sqrt(np.mean(np.square(audio, dtype=np.float32)))) if audio.size else 0.0
     return {
         "lufs": estimate_integrated_lufs(audio, sample_rate),
         "rms": rms,
@@ -344,7 +469,7 @@ def apply_quality_booster(
     if abs(total_gain_db) <= 1e-12 and not apply_limiter:
         return audio.copy()
     gain = 10.0 ** (total_gain_db / 20.0)
-    saturated = np.tanh(gain * audio.astype(np.float64, copy=False))
+    saturated = np.tanh(gain * audio.astype(np.float32, copy=False))
     if not apply_limiter:
         return saturated.astype(np.float32)
     return apply_true_peak_limiter(

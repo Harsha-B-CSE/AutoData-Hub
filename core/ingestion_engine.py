@@ -499,8 +499,35 @@ def read_delimited(
     )
 
 
+class IngestionError(ValueError):
+    """Structured error raised for unsupported or malformed ingestion sources."""
+
+
 def get_excel_sheet_names(file_source: Union[str, Path, BinaryIO]) -> List[str]:
     """Inspects and returns sheet names available in an Excel workbook."""
+    name = (
+        str(file_source)
+        if isinstance(file_source, (str, Path))
+        else str(getattr(file_source, "name", "") or "")
+    ).lower()
+    if name.endswith(".xls"):
+        try:
+            import xlrd  # type: ignore
+        except ImportError as exc:
+            raise IngestionError(
+                "Legacy binary .xls files require the optional 'xlrd' package; "
+                "install xlrd or re-save the workbook as .xlsx."
+            ) from exc
+        if isinstance(file_source, (str, Path)):
+            book = xlrd.open_workbook(filename=str(file_source))
+        else:
+            pos = file_source.tell() if hasattr(file_source, "tell") else None
+            payload = file_source.read()
+            if pos is not None and hasattr(file_source, "seek"):
+                file_source.seek(pos)
+            book = xlrd.open_workbook(file_contents=payload)
+        return list(book.sheet_names())
+
     import openpyxl
     if isinstance(file_source, (str, Path)):
         wb = openpyxl.load_workbook(filename=str(file_source), read_only=True)
@@ -518,12 +545,30 @@ def get_excel_sheet_names(file_source: Union[str, Path, BinaryIO]) -> List[str]:
 def read_excel(
     file_source: Union[str, Path, BinaryIO],
     sheet_name: Optional[Union[str, int]] = None,
+    file_type: Optional[str] = None,
     **kwargs,
 ) -> pd.DataFrame:
     """
-    Ingests Excel (.xlsx, .xls) files via openpyxl with dynamic sheet selection.
+    Ingests Excel workbooks, using openpyxl for .xlsx/.xlsm and xlrd for legacy .xls.
     """
     target_sheet = 0 if sheet_name is None else sheet_name
+    fmt = (file_type or "").lower().strip(".")
+    if not fmt:
+        if isinstance(file_source, (str, Path)):
+            fmt = Path(file_source).suffix.lower().strip(".")
+        elif getattr(file_source, "name", None):
+            fmt = Path(str(file_source.name)).suffix.lower().strip(".")
+
+    if fmt == "xls":
+        try:
+            import xlrd  # noqa: F401
+        except ImportError as exc:
+            raise IngestionError(
+                "Legacy binary .xls files require the optional 'xlrd' package; "
+                "install xlrd or convert the file to .xlsx."
+            ) from exc
+        return pd.read_excel(file_source, sheet_name=target_sheet, engine="xlrd", **kwargs)
+
     return pd.read_excel(file_source, sheet_name=target_sheet, engine="openpyxl", **kwargs)
 
 
@@ -619,6 +664,30 @@ LARGE_DATASET_BYTES = 100 * 1024 * 1024  # 100 MB
 CHUNK_SIZE_DEFAULT = 50000
 
 
+def _source_byte_size(source: Any) -> Optional[int]:
+    """Determine byte length for file paths or in-memory upload/buffer streams."""
+    if isinstance(source, (str, Path)) and os.path.exists(source):
+        return int(os.path.getsize(source))
+    explicit_size = getattr(source, "size", None)
+    if isinstance(explicit_size, (int, np.integer)) and explicit_size >= 0:
+        return int(explicit_size)
+    if hasattr(source, "getbuffer"):
+        try:
+            return int(source.getbuffer().nbytes)
+        except Exception:
+            pass
+    if hasattr(source, "seek") and hasattr(source, "tell"):
+        try:
+            current = source.tell()
+            source.seek(0, io.SEEK_END)
+            end_pos = int(source.tell())
+            source.seek(current)
+            return end_pos
+        except Exception:
+            pass
+    return None
+
+
 def ingest_dataset(
     source: Union[str, Path, BinaryIO, TextIO, DBConnectorConfig],
     file_type: Optional[str] = None,
@@ -675,12 +744,9 @@ def ingest_dataset(
         elif not fmt and getattr(source, "name", None):
             fmt = Path(str(source.name)).suffix.lower().strip(".")
 
-        # Check file size for chunked streaming safeguard
-        is_large = False
-        if isinstance(source, (str, Path)) and os.path.exists(source):
-            file_bytes = os.path.getsize(source)
-            if file_bytes >= LARGE_DATASET_BYTES:
-                is_large = True
+        # Check byte size for chunked streaming safeguard (paths and memory buffers)
+        file_bytes = _source_byte_size(source)
+        is_large = file_bytes is not None and file_bytes >= LARGE_DATASET_BYTES
 
         effective_chunksize = chunksize or (CHUNK_SIZE_DEFAULT if is_large else None)
 
@@ -705,8 +771,8 @@ def ingest_dataset(
                     chunks.append(chunk_clean)
                 df = pd.concat(chunks, ignore_index=True)
 
-        elif fmt in ("xlsx", "xls"):
-            df = read_excel(source, sheet_name=sheet_name, **kwargs)
+        elif fmt in ("xlsx", "xlsm", "xltx", "xltm", "xls"):
+            df = read_excel(source, sheet_name=sheet_name, file_type=fmt, **kwargs)
 
         elif fmt in ("parquet", "pq"):
             df = read_arrow(source, format_type="parquet", **kwargs)

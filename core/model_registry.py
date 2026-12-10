@@ -9,9 +9,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import importlib.metadata as importlib_metadata
 import os
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, Optional
+
+
+_INITIAL_HOME = Path.home()
+_INITIAL_USER_CACHE = _INITIAL_HOME / ".cache"
 
 
 class ExecutionTier(Enum):
@@ -106,24 +111,38 @@ class ModelRegistry:
     MODELS: Dict[str, ModelMeta] = REGISTRY
 
     @classmethod
-    def resolve_tier(cls, model_key: str) -> ExecutionTier:
-        """Dual-Path Lookup Strategy.
+    def _resolve_user_cache_dir(cls, meta: ModelMeta) -> Path:
+        """Resolve *meta.user_cache_dir*, honoring dynamic Path.home() overrides."""
+        current_home = Path.home()
+        if current_home != _INITIAL_HOME:
+            try:
+                rel = meta.user_cache_dir.relative_to(_INITIAL_USER_CACHE)
+                return current_home / ".cache" / rel
+            except ValueError:
+                pass
+        return meta.user_cache_dir
 
-        1. Checks project workspace storage (``storage/models/<modality>/``)
-        2. Checks OS environment cache directory (``~/.cache/``)
-        Returns ``ExecutionTier.SOTA_NEURAL`` if weights exist in either location,
-        otherwise gracefully returns ``ExecutionTier.CLASSICAL_FALLBACK``.
-        """
+    @classmethod
+    def resolve_weight_path(cls, model_key: str) -> Optional[Path]:
+        """Resolve a non-empty weight file via workspace storage or OS caches."""
         meta = cls.REGISTRY.get(str(model_key).lower())
         if not meta:
-            return ExecutionTier.CLASSICAL_FALLBACK
+            return None
 
-        # Path 1: Local Project Workspace Storage
-        if meta.local_path.exists() and meta.local_path.stat().st_size > 0:
-            return ExecutionTier.SOTA_NEURAL
-
-        # Path 2: Runtime modality directories (models/image_restoration or models/voice)
         project_root = Path(__file__).resolve().parents[1]
+
+        # Path 1: Local Project Workspace Storage (`storage/models/<modality>/...`)
+        local_candidates = [meta.local_path]
+        if not meta.local_path.is_absolute() and not cls.BASE_DIR.exists():
+            local_candidates.append(project_root / meta.local_path)
+        for candidate in local_candidates:
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return candidate
+            except OSError:
+                continue
+
+        # Path 2: Runtime modality directories (`models/...` or explicit env overrides)
         if meta.modality in ("vision", "video"):
             env_dir = os.getenv("AUTODATA_IMAGE_MODEL_DIR")
             runtime_dir = (
@@ -136,8 +155,11 @@ class ModelRegistry:
                 vision_candidates.append("DarkIR_384.pt")
             for filename in vision_candidates:
                 candidate = runtime_dir / filename
-                if candidate.is_file() and candidate.stat().st_size > 0:
-                    return ExecutionTier.SOTA_NEURAL
+                try:
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        return candidate
+                except OSError:
+                    continue
         elif meta.modality == "voice":
             env_dir = os.getenv("AUTODATA_VOICE_MODEL_DIR") or os.getenv("AUTODATA_VOICE_MODELS_DIR")
             runtime_dir = (
@@ -145,17 +167,64 @@ class ModelRegistry:
                 if env_dir
                 else project_root / "models" / "voice"
             )
-            candidate = runtime_dir / meta.local_path.name
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return ExecutionTier.SOTA_NEURAL
+            voice_candidates = [meta.local_path.name]
+            if str(model_key).lower() == "deepfilternet3":
+                voice_candidates.extend(["dfnet3.onnx", "deepfilternet3.pt", "deepfilternet3.torchscript"])
+            elif str(model_key).lower() == "mp_senet":
+                voice_candidates.extend(["mp_senet.onnx", "voicefixer.onnx", "mp_senet.pt"])
+            for filename in voice_candidates:
+                candidate = runtime_dir / filename
+                try:
+                    if candidate.is_file() and candidate.stat().st_size > 0:
+                        return candidate
+                except OSError:
+                    continue
 
-        # Path 3: OS User Environment Cache
-        if meta.user_cache_dir.exists():
-            cached_files = list(meta.user_cache_dir.glob("*"))
-            if any(f.stat().st_size > 0 for f in cached_files if f.is_file()):
-                return ExecutionTier.SOTA_NEURAL
+        # Path 3: OS User Environment Cache (`~/.cache/...`)
+        cache_dir = cls._resolve_user_cache_dir(meta)
+        try:
+            if cache_dir.is_dir():
+                for cached in sorted(cache_dir.rglob("*")):
+                    if cached.is_file() and cached.stat().st_size > 0:
+                        return cached
+        except OSError:
+            return None
 
-        return ExecutionTier.CLASSICAL_FALLBACK
+        return None
+
+    @classmethod
+    def resolve_tier(cls, model_key: str) -> ExecutionTier:
+        """Dual-Path Lookup Strategy.
+
+        1. Checks project workspace storage (``storage/models/<modality>/``)
+        2. Checks OS environment cache directory (``~/.cache/``)
+        Returns ``ExecutionTier.SOTA_NEURAL`` if non-empty weights exist in either
+        location, otherwise gracefully returns ``ExecutionTier.CLASSICAL_FALLBACK``.
+        """
+        return (
+            ExecutionTier.SOTA_NEURAL
+            if cls.resolve_weight_path(model_key) is not None
+            else ExecutionTier.CLASSICAL_FALLBACK
+        )
+
+    @classmethod
+    def check_onnxruntime_isolation(cls) -> Dict[str, Any]:
+        """Verify ``onnxruntime`` and ``onnxruntime-gpu`` are never mixed."""
+        installed: list[str] = []
+        try:
+            for dist in importlib_metadata.distributions():
+                name = str(dist.metadata.get("Name", "")).strip().lower()
+                if name in {"onnxruntime", "onnxruntime-gpu"} and name not in installed:
+                    installed.append(name)
+        except Exception:
+            pass
+        installed.sort()
+        conflict = {"onnxruntime", "onnxruntime-gpu"}.issubset(installed)
+        return {
+            "isolated": not conflict,
+            "conflict": conflict,
+            "installed_packages": installed,
+        }
 
     @classmethod
     def get_meta(cls, model_key: str) -> ModelMeta | None:

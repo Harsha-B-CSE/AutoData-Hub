@@ -1,5 +1,6 @@
 """Video staging, working-set admission, partial results, and deferred export."""
 
+from contextlib import nullcontext
 import io
 import json
 import zipfile
@@ -12,6 +13,12 @@ from streamlit.testing.v1 import AppTest
 from core.schema_inference import ExecutionStatus
 from modules.video import extract_keyframes, iter_video_frames, open_video_source, process_video_pipeline
 from modules.video import keyframe_extractor as extractor
+from modules.video.keyframe_extractor import (
+    get_video_memory_budget_bytes,
+    get_video_max_upload_bytes,
+    get_video_max_keyframes,
+    prefer_gpu,
+)
 from modules.video.artifacts import publish_video_artifacts
 from ui.tabs import tab_video
 
@@ -224,6 +231,70 @@ def test_exact_budget_boundary_is_inclusive(clip):
     assert exact.status == below.status == ExecutionStatus.PARTIAL
 
 
+@pytest.mark.parametrize(("reported", "limit", "expected", "basis", "ratio"), [
+    (0, 10, 6, "observed_eof", 0.5), (1, 10, 6, "observed_eof", 0.5),
+    (8, 1, 8, "container_estimate", 1 / 8), (0, 1, None, "unknown", None),
+    (1, 1, None, "unknown", None), (8, 10, 8, "container_estimate", 3 / 8),
+])
+def test_coverage_counts_analyzed_frames_not_stride_or_lookahead(monkeypatch, reported, limit, expected, basis, ratio):
+    cap = Capture(16, 16, reported=reported, readable=6)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_: cap)
+    result = process_video_pipeline(b"clip", sample_every_n_frames=2, max_keyframes=limit)
+    m = result.module_result.metrics
+    assert (m["coverage_total_frames"], m["coverage_basis"], m["coverage_ratio"]) == (expected, basis, ratio)
+    assert m["sampled_frames"] == m["keyframe_count"]
+    assert m["total_frames"] == expected
+    assert result.metadata["sampled_frames"] == m["keyframe_count"]
+    assert result.metadata["total_frames"] == expected
+    assert m["keyframe_count"] == cap.retrieves and m["frames_scanned"] > cap.retrieves
+    assert m["sampling_complete"] == (basis == "observed_eof")
+    assert ("unknown" in m["coverage_summary"]) == (ratio is None)
+
+
+def test_neural_intermediates_are_not_retained_as_a_third_sequence(clip, monkeypatch):
+    import weakref
+    from modules.image import neural_restoration
+
+    previous = []
+    def restore(frame, **_):
+        assert not previous or previous[-1]() is None
+        output = frame.copy()
+        previous.append(weakref.ref(output))
+        return {"neural_applied": True, "image_bgr": output, "runtime": "test"}
+
+    monkeypatch.setattr(neural_restoration, "run_neural_restoration", restore)
+    result = process_video_pipeline(clip, processing_tier="tier2", sample_every_n_frames=4)
+    assert result.status == ExecutionStatus.SUCCESS, result.error_message
+    m = result.module_result.metrics
+    assert m["neural_frames_enhanced"] == len(previous) == 6 and all(ref() is None for ref in previous)
+    assert 0 < m["neural_workspace_bytes"] < m["estimated_peak_bytes"] <= m["memory_budget_bytes"]
+
+    previous.clear()
+    result = process_video_pipeline(clip, processing_tier="tier2", memory_budget_bytes=4 * 2**20, sample_every_n_frames=4)
+    m = result.module_result.metrics
+    assert not previous and not m["neural_applied"] and m["neural_fallback_reason"] == "neural_workspace_exceeds_budget"
+    assert m["estimated_peak_bytes"] <= m["memory_budget_bytes"] == 4 * 2**20
+
+
+def test_large_publication_is_not_buffered_for_playback_or_download(tmp_path, monkeypatch):
+    from modules.video.artifacts import file_signature
+
+    monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path))
+    out = tmp_path / "out"
+    out.mkdir()
+    path = out / "video_processed_1080p.mp4"
+    path.write_bytes(b"published")
+    monkeypatch.setattr(tab_video.st, "session_state", {"video_output_path": path})
+    monkeypatch.setattr(tab_video.st, "video", lambda *a, **k: pytest.fail("Oversized file opened as a player"))
+    warnings = []
+    monkeypatch.setattr(tab_video.st, "warning", warnings.append)
+    tab_video.render_video_download_panel({"memory_budget_bytes": 10, "retained_output_bytes": 2})
+    assert warnings and "published" in warnings[0] and "budget" in warnings[0]
+    with pytest.raises(ValueError, match="budget"):
+        tab_video._download_bytes(path, file_signature(path.stat()), 8)
+    assert path.read_bytes() == b"published"
+
+
 def test_download_is_deferred_and_contains_exactly_the_selected_outputs(monkeypatch, tmp_path, clip):
     monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
     result = process_video_pipeline(clip, max_keyframes=3, sample_every_n_frames=2)
@@ -246,10 +317,18 @@ def test_download_is_deferred_and_contains_exactly_the_selected_outputs(monkeypa
     with zipfile.ZipFile(io.BytesIO(download())) as archive:
         names = [f"frames/frame_{i:04d}.png" for i in (0, 2, 4)]
         assert archive.namelist() == ["video_telemetry_manifest.json", *names]
-        assert json.loads(archive.read("video_telemetry_manifest.json"))["status"] == "partial"
+        manifest = json.loads(archive.read("video_telemetry_manifest.json"))
+        assert manifest["status"] == "partial" and manifest["metrics"]["coverage_ratio"] == 3 / 24
         for name, expected in zip(names, result.transformed_frames, strict=True):
             image = cv2.imdecode(np.frombuffer(archive.read(name), np.uint8), cv2.IMREAD_COLOR)
             np.testing.assert_array_equal(image, expected)
+
+    captions = []
+    monkeypatch.setattr(tab_video.st, "caption", captions.append)
+    buttons.clear()
+    tab_video.render_video_download_panel(result.module_result.metrics)
+    assert any("Analyzed 3 of 24" in c for c in captions)
+    assert "dl_video_mp4_in_tab" in buttons and "dl_video_zip_in_tab" in buttons
 
 
 def test_ui_warns_on_partial_sampling_and_drops_stale_result(monkeypatch, tmp_path, clip):
@@ -268,9 +347,133 @@ def test_ui_warns_on_partial_sampling_and_drops_stale_result(monkeypatch, tmp_pa
     assert not stream.requests and not app.exception
     app.button(key="video_run_pipeline").click().run()
     assert not app.exception and any("Partial sampling" in w.value for w in app.warning)
+    assert any("Analyzed 1 of 24" in c.value and "container estimate" in c.value for c in app.caption)
     assert len(app.tabs) == 4
     app.session_state["clip"] = {"bytes": b"corrupt", "filename": clip.name}
     app.run()
     assert not app.tabs and "video_transform_result" not in app.session_state
     app.button(key="video_run_pipeline").click().run()
     assert not app.exception and app.error and not app.tabs
+
+
+# --- .env-configurable budget tests ---
+
+
+def test_env_memory_budget_override(monkeypatch):
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "512")
+    assert get_video_memory_budget_bytes() == 512 * 1024 * 1024
+
+
+def test_env_max_upload_override(monkeypatch):
+    monkeypatch.setenv("VIDEO_MAX_UPLOAD_MIB", "100")
+    assert get_video_max_upload_bytes() == 100 * 1024 * 1024
+
+
+def test_env_max_keyframes_override(monkeypatch, clip):
+    monkeypatch.setenv("VIDEO_MAX_KEYFRAMES", "5")
+    result = extract_keyframes(clip, sample_every_n_frames=1)
+    assert result["keyframe_count"] <= 5
+
+
+def test_malformed_env_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "garbage")
+    assert get_video_memory_budget_bytes() == 224 * 1024 * 1024
+    monkeypatch.setenv("VIDEO_MAX_UPLOAD_MIB", "garbage")
+    assert get_video_max_upload_bytes() == 200 * 1024 * 1024
+
+
+def test_negative_env_clamps_to_safe_min(monkeypatch):
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "-100")
+    assert get_video_memory_budget_bytes() == 64 * 1024 * 1024
+    monkeypatch.setenv("VIDEO_MAX_UPLOAD_MIB", "-50")
+    assert get_video_max_upload_bytes() == 64 * 1024 * 1024
+
+
+def test_env_over_clamps_to_safe_max(monkeypatch):
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "99999")
+    assert get_video_memory_budget_bytes() == 8192 * 1024 * 1024
+
+
+def test_prefer_gpu_defaults_to_true(monkeypatch):
+    monkeypatch.delenv("PREFER_GPU", raising=False)
+    assert prefer_gpu() is True
+
+
+def test_prefer_gpu_false(monkeypatch):
+    monkeypatch.setenv("PREFER_GPU", "false")
+    assert prefer_gpu() is False
+
+
+# --- GPU-primary routing tests ---
+
+
+def _fake_hardware_ctx(is_gpu: bool) -> dict:
+    return {
+        "is_gpu": is_gpu,
+        "device": "cuda" if is_gpu else "cpu",
+        "pytorch_device": "cuda" if is_gpu else "cpu",
+        "device_name": "Test GPU" if is_gpu else "CPU Host",
+        "vram_total_mb": 6144 if is_gpu else None,
+        "execution_provider": "CUDAExecutionProvider" if is_gpu else "CPUExecutionProvider",
+        "providers": (["CUDAExecutionProvider", "CPUExecutionProvider"] if is_gpu
+                      else ["CPUExecutionProvider"]),
+        "torch_available": is_gpu,
+        "onnxruntime_available": True,
+        "autocast_context": nullcontext,
+    }
+
+
+def test_gpu_primary_device_used_when_cuda_available(monkeypatch, clip):
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.get_cached_hardware_context",
+        lambda: _fake_hardware_ctx(True),
+    )
+    monkeypatch.setenv("PREFER_GPU", "true")
+    result = process_video_pipeline(clip, processing_tier="tier1")
+    assert result.module_result.metrics["device_used"] == "cuda"
+    assert result.module_result.metrics["budget_mib"] == 224.0
+
+
+def test_cpu_fallback_when_cuda_unavailable(monkeypatch, clip):
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.get_cached_hardware_context",
+        lambda: _fake_hardware_ctx(False),
+    )
+    monkeypatch.setenv("PREFER_GPU", "true")
+    result = process_video_pipeline(clip, processing_tier="tier1")
+    assert result.module_result.metrics["device_used"] == "cpu"
+
+
+def test_prefer_gpu_false_uses_cpu_even_when_cuda_available(monkeypatch, clip):
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.get_cached_hardware_context",
+        lambda: _fake_hardware_ctx(True),
+    )
+    monkeypatch.setenv("PREFER_GPU", "false")
+    result = process_video_pipeline(clip, processing_tier="tier1")
+    assert result.module_result.metrics["device_used"] == "cpu"
+
+
+def test_env_budget_flows_through_to_pipeline_metrics(monkeypatch, clip):
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "300")
+    result = process_video_pipeline(clip, processing_tier="tier1")
+    m = result.module_result.metrics
+    assert m["budget_mib"] == 300.0
+    assert m["memory_budget_bytes"] == 300 * 1024 * 1024
+
+
+def test_explicit_low_budget_triggers_neural_workspace_exceeds_budget(clip):
+    result = process_video_pipeline(clip, processing_tier="tier2",
+                                      memory_budget_bytes=4 * 2**20, sample_every_n_frames=4)
+    m = result.module_result.metrics
+    assert not m["neural_applied"]
+    assert m["neural_fallback_reason"] == "neural_workspace_exceeds_budget"
+    assert m["estimated_peak_bytes"] <= m["memory_budget_bytes"] == 4 * 2**20
+
+
+def test_explicit_high_budget_enables_neural(clip):
+    result = process_video_pipeline(clip, processing_tier="tier2",
+                                      memory_budget_bytes=512 * 2**20, sample_every_n_frames=4)
+    m = result.module_result.metrics
+    assert m["neural_applied"]
+    assert m["neural_fallback_reason"] is None

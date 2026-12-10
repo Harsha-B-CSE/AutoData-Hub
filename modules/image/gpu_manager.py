@@ -4,13 +4,35 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
+from functools import lru_cache, wraps
 import os
 from pathlib import Path
 import sys
+import threading
 import types
 from typing import Any, Callable, Dict
 
-import streamlit as st
+
+def _bounded_resource_cache(maxsize: int) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Serialize cold starts as well as eviction; native sessions are expensive to duplicate."""
+    def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        cached = lru_cache(maxsize=maxsize)(fn)
+        lock = threading.RLock()
+
+        @wraps(fn)
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            with lock:
+                return cached(*args, **kwargs)
+
+        def clear() -> None:
+            with lock:
+                cached.cache_clear()
+
+        _wrapper.clear = clear  # type: ignore[attr-defined]
+        _wrapper.cache_clear = clear  # type: ignore[attr-defined]
+        return _wrapper
+
+    return _decorator
 
 
 class _HardwareSnapshot(Mapping[str, Any]):
@@ -185,7 +207,7 @@ def _probe_vision_execution_context() -> Dict[str, Any]:
     }
 
 
-@st.cache_resource(show_spinner=False)
+@_bounded_resource_cache(maxsize=1)
 def get_cached_hardware_context() -> Mapping[str, Any]:
     """Probe once across sessions without sharing mutable discovery results."""
     return _HardwareSnapshot(_probe_vision_execution_context())
@@ -233,7 +255,7 @@ def _create_onnx_session(
         )
 
 
-@st.cache_resource(show_spinner=False, max_entries=2)
+@_bounded_resource_cache(maxsize=2)
 def _cached_onnx_session(
     model_path: str,
     file_versions: tuple[tuple[str, int, int], ...],

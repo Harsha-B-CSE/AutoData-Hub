@@ -596,7 +596,7 @@ def _master_levels(
     channel_axis: int | None = None,
 ) -> Dict[str, float]:
     samples, _ = _as_samples_channels(audio, channel_axis)
-    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) if samples.size else 0.0
+    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float32)))) if samples.size else 0.0
     oversampled = (
         signal.resample_poly(samples, 16, 1, axis=0, window=("kaiser", 8.6))
         if samples.size

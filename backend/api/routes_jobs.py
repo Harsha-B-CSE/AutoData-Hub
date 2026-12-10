@@ -11,21 +11,29 @@ from backend.db.session import get_db
 from backend.db.models import ProcessingJob, Dataset, QualityReport, BenchmarkLog
 from backend.engines.tabular import load_tabular_file
 from backend.config import settings
+from backend.core.auth import TenantContext, require_auth
+from backend.api.job_access import owned_jobs, require_job
 from backend.core.security import resolve_path_within
 
 router = APIRouter(prefix="/api/v1", tags=["Job Management & Telemetry"])
 
 @router.get("/jobs")
 def list_jobs(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
-    jobs = db.query(ProcessingJob).order_by(ProcessingJob.created_at.desc()).limit(limit).all()
+    jobs = (
+        owned_jobs(db, auth.tenant_id)
+        .order_by(ProcessingJob.created_at.desc())
+        .limit(limit)
+        .all()
+    )
     results = []
-    for j in jobs:
-        ds = db.query(Dataset).filter(Dataset.id == j.dataset_id).first()
+    for j, ds in jobs:
         results.append({
             "job_id": j.id,
+            "tenant_id": j.tenant_id,
             "dataset_id": j.dataset_id,
             "filename": ds.original_filename if ds else "Unknown",
             "file_type": ds.file_type if ds else "unknown",
@@ -43,13 +51,10 @@ def list_jobs(
 @router.get("/jobs/{job_id}")
 def get_job_status(
     job_id: str,
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
-    job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    ds = db.query(Dataset).filter(Dataset.id == job.dataset_id).first()
+    job, ds = require_job(db, auth.tenant_id, job_id)
 
     elapsed_ms = None
     if job.started_at:
@@ -58,6 +63,7 @@ def get_job_status(
 
     return {
         "job_id": job.id,
+        "tenant_id": job.tenant_id,
         "dataset_id": job.dataset_id,
         "filename": ds.original_filename if ds else "Unknown",
         "file_type": ds.file_type if ds else "unknown",
@@ -75,8 +81,10 @@ def get_job_status(
 @router.get("/jobs/{job_id}/benchmarks")
 def get_job_benchmarks(
     job_id: str,
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
+    require_job(db, auth.tenant_id, job_id)
     benchmarks = db.query(BenchmarkLog).filter(BenchmarkLog.job_id == job_id).order_by(BenchmarkLog.id.asc()).all()
     return [
         {
@@ -93,14 +101,14 @@ def get_job_benchmarks(
 @router.get("/jobs/{job_id}/quality")
 def get_job_quality(
     job_id: str,
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
+    job, ds = require_job(db, auth.tenant_id, job_id)
+
     qr = db.query(QualityReport).filter(QualityReport.job_id == job_id).first()
     if not qr:
         raise HTTPException(status_code=404, detail="Quality report not found for this job")
-
-    job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-    ds = db.query(Dataset).filter(Dataset.id == job.dataset_id).first() if job else None
 
     return {
         "job_id": qr.job_id,
@@ -117,19 +125,14 @@ def get_job_quality(
 def get_job_diff(
     job_id: str,
     limit: int = Query(25, ge=1, le=100),
+    auth: TenantContext = Depends(require_auth),
     db: Session = Depends(get_db)
 ):
     """
     Returns before and after sample data for side-by-side tabular comparison
     or image comparison.
     """
-    job = db.query(ProcessingJob).filter(ProcessingJob.id == job_id).first()
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    ds = db.query(Dataset).filter(Dataset.id == job.dataset_id).first()
-    if not ds:
-        raise HTTPException(status_code=404, detail="Dataset not found")
+    job, ds = require_job(db, auth.tenant_id, job_id)
 
     raw_path = Path(ds.storage_path)
 
@@ -203,11 +206,14 @@ def get_job_diff(
 @router.get("/jobs/{job_id}/image/{image_name:path}")
 def get_processed_job_image(
     job_id: str,
-    image_name: str
+    image_name: str,
+    auth: TenantContext = Depends(require_auth),
+    db: Session = Depends(get_db)
 ):
     """
     Streams a processed image raster for split diff preview.
     """
+    require_job(db, auth.tenant_id, job_id)
     proc_dir = resolve_path_within(settings.PROCESSED_STORAGE_DIR, job_id, "processed_images")
     proc_img = resolve_path_within(proc_dir, image_name)
     if proc_img.is_file() and proc_img.suffix.lower() in settings.IMAGE_EXTENSIONS:

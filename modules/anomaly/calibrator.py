@@ -5,30 +5,67 @@ from __future__ import annotations
 from typing import Tuple
 
 import numpy as np
+from scipy.stats import rankdata
 
 
 def _normalize_score_matrix(scores_matrix: np.ndarray) -> np.ndarray:
-    """Min-max normalize anomaly-oriented model scores without mutating input."""
+    """Empirical rank-based quantile normalize anomaly-oriented scores to [0, 1]."""
     scores = np.asarray(scores_matrix, dtype=float).copy()
     if scores.ndim != 2:
         raise ValueError("scores_matrix must be a 2-D array.")
-    if scores.shape[0] == 0 or scores.shape[1] == 0:
+    n_samples, n_cols = scores.shape
+    if n_samples == 0 or n_cols == 0:
         return np.zeros(scores.shape, dtype=float)
 
-    for column_index in range(scores.shape[1]):
+    normalized = np.zeros(scores.shape, dtype=float)
+    for column_index in range(n_cols):
         column = scores[:, column_index]
         finite_mask = np.isfinite(column)
         if not finite_mask.any():
-            scores[:, column_index] = 0.0
             continue
         finite_min = float(column[finite_mask].min())
-        scores[~finite_mask, column_index] = finite_min
+        col_clean = np.where(finite_mask, column, finite_min)
+        if np.ptp(col_clean) <= 1e-12 or n_samples == 1:
+            normalized[:, column_index] = 0.0
+            continue
+        ranks = rankdata(col_clean, method="average")
+        normalized[:, column_index] = np.clip((ranks - 1.0) / (n_samples - 1.0), 0.0, 1.0)
 
-    minimums = np.min(scores, axis=0)
-    ptp_values = np.ptp(scores, axis=0)
-    ptp_values[ptp_values == 0] = 1.0
-    normalized = (scores - minimums) / (ptp_values + 1e-9)
-    return np.clip(normalized, 0.0, 1.0)
+    return normalized
+
+
+def _compute_z_matrix(scores: np.ndarray) -> np.ndarray:
+    """Compute column-wise robust z-scores (MAD-consistent scale, std fallback)."""
+    n_samples, n_models = scores.shape
+    z_cols = np.zeros((n_samples, n_models), dtype=float)
+    for col_idx in range(n_models):
+        col = scores[:, col_idx]
+        finite = np.isfinite(col)
+        if not finite.any():
+            continue
+        col_clean = np.where(finite, col, float(col[finite].min()))
+        med = float(np.median(col_clean))
+        mad = float(np.median(np.abs(col_clean - med)))
+        scale = 1.4826 * mad if mad > 1e-9 else float(np.std(col_clean))
+        if scale > 1e-9:
+            z_cols[:, col_idx] = (col_clean - med) / scale
+    return z_cols
+
+
+def compute_individual_flags(
+    scores_matrix: np.ndarray,
+    normalized_scores: np.ndarray,
+    threshold_mode: str = "adaptive_3sigma",
+    contamination: float = 0.05,
+    k_sigma: float = 3.0,
+) -> np.ndarray:
+    """Derive per-detector binary anomaly votes aligned with the active threshold mode."""
+    scores = np.asarray(scores_matrix, dtype=float)
+    if threshold_mode == "adaptive_3sigma":
+        z_cols = _compute_z_matrix(scores)
+        per_model_z = max(1.5, 0.75 * float(k_sigma)) if float(k_sigma) > 0.0 else 0.0
+        return (z_cols >= per_model_z).astype(int)
+    return (normalized_scores >= (1.0 - float(contamination))).astype(int)
 
 
 def calibrate_ensemble_scores(
@@ -38,7 +75,7 @@ def calibrate_ensemble_scores(
     k_sigma: float = 3.0,
     min_vote_ratio: float = 0.66,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Calibrate multi-model scores using adaptive 3-sigma or a quantile cutoff."""
+    """Calibrate multi-model scores using rank-quantile mapping and adaptive 3-sigma / quantile cutoffs."""
     scores = np.asarray(scores_matrix, dtype=float)
     if scores.ndim != 2:
         raise ValueError("scores_matrix must be a 2-D array.")
@@ -61,21 +98,29 @@ def calibrate_ensemble_scores(
 
     normalized_scores = _normalize_score_matrix(scores)
     ensemble_score = np.mean(normalized_scores, axis=1)
+    individual_flags = compute_individual_flags(
+        scores,
+        normalized_scores,
+        threshold_mode=threshold_mode,
+        contamination=contamination,
+        k_sigma=k_sigma,
+    )
+    vote_counts = np.sum(individual_flags, axis=1)
+    required_votes = int(np.ceil(min_vote_ratio * n_models))
 
-    mean_score = float(np.mean(ensemble_score))
-    score_sigma = float(np.std(ensemble_score))
     if threshold_mode == "adaptive_3sigma":
-        dynamic_cutoff = (
-            mean_score + 1.0
-            if score_sigma < 1e-6
-            else mean_score + (k_sigma * score_sigma)
-        )
+        # Compute standardized detector deviations for k-sigma extreme tail gating
+        # while keeping ensemble_score rank-calibrated in [0, 1].
+        z_cols = _compute_z_matrix(scores)
+        z_ensemble = np.mean(z_cols, axis=1)
+        tail_mask = (z_ensemble >= float(k_sigma)) & (vote_counts >= required_votes)
+        if np.any(tail_mask):
+            dynamic_cutoff = float(np.min(ensemble_score[tail_mask]))
+        else:
+            dynamic_cutoff = float(np.max(ensemble_score)) + 1.0
     else:
         dynamic_cutoff = float(np.quantile(ensemble_score, 1.0 - contamination))
 
-    individual_flags = (normalized_scores >= 0.5).astype(int)
-    vote_counts = np.sum(individual_flags, axis=1)
-    required_votes = int(np.ceil(min_vote_ratio * n_models))
     anomaly_flags = (
         (ensemble_score >= dynamic_cutoff)
         & (vote_counts >= required_votes)

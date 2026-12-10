@@ -58,7 +58,7 @@ def render_video_app(uploaded_file) -> None:
         help=(
             "**What it does:** Samples every *N*-th video frame for keyframe analysis, blur diagnostics, and neural keyframe export.\n\n"
             "**When to lower (1–3):** Fast-moving action, brief micro-cuts, or short clips (<30s).\n\n"
-            "**When to raise (10–30):** Long videos (>2 min) to cover the full timeline inside the working memory cap (`120` keyframes max). Full MP4 export still encodes every frame."
+            "**When to raise (10–30):** Sample a longer interval before reaching the memory or keyframe limit. Skipped frames are not analyzed. Full MP4 export still encodes every frame."
         ),
     )
     scene_thresh = c2.slider(
@@ -184,6 +184,7 @@ def render_video_app(uploaded_file) -> None:
     if result.status == ExecutionStatus.FAILED:
         st.error(result.error_message or "Video processing failed.")
         return
+    st.caption(result.module_result.metrics["coverage_summary"] + " Blur, scene and ZIP results describe these samples only.")
     if result.status == ExecutionStatus.PARTIAL:
         for issue in result.module_result.issues:
             st.warning(issue)

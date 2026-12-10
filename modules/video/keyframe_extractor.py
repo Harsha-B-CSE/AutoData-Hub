@@ -11,15 +11,103 @@ from typing import Any, Dict, Iterator, Tuple
 
 import cv2
 import numpy as np
+from dotenv import load_dotenv
+
+# Load .env if present; idempotent and safe when absent (no exception raised).
+load_dotenv()
 
 
 # Worker buffer allowance, not an RSS limit. Leave headroom for imports,
 # allocators, and native codec state inside a roughly 500 MB worker.
-MAX_MEMORY_BUDGET_BYTES = 224 * 1024 * 1024
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+_DEFAULT_MEMORY_BUDGET_BYTES = 224 * 1024 * 1024
+_DEFAULT_UPLOAD_BYTES = 200 * 1024 * 1024
+MAX_MEMORY_BUDGET_BYTES = _DEFAULT_MEMORY_BUDGET_BYTES
+MAX_UPLOAD_BYTES = _DEFAULT_UPLOAD_BYTES
 _CHUNK_BYTES = 256 * 1024
 _FIXED_WORKSPACE = 1024 * 1024
 _MAX_DECODE_PIXELS = 4096 * 2160
+
+# Env-configurable clamp bounds (MiB).
+_MIN_BUDGET_MIB = 64
+_MAX_BUDGET_MIB = 8192
+_MIN_UPLOAD_MIB = 64
+_MAX_UPLOAD_MIB = 8192
+_MIN_KEYFRAMES = 1
+_MAX_KEYFRAMES = 10000
+_DEFAULT_MAX_KEYFRAMES = 120
+_DEFAULT_CUDA_BUDGET_MIB = 1024
+
+
+def _parse_env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    """Parse an env var int, clamping to [minimum, maximum]; fallback to default on malformed/absent."""
+    try:
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, value))
+
+
+def _env_or_constant(env_name: str, current_constant: int, default_constant: int,
+                     default_mib: int, min_mib: int, max_mib: int) -> int:
+    """Return env value when set and constant is at default; else the constant.
+
+    Lets `.env` edits and ``monkeypatch.setenv`` take effect at runtime, while
+    keeping module-level constants monkeypatchable for existing tests.
+    """
+    if os.getenv(env_name) is not None and current_constant == default_constant:
+        return _parse_env_int(env_name, default_mib, min_mib, max_mib) * 1024 * 1024
+    return current_constant
+
+
+def get_video_memory_budget_bytes() -> int:
+    """Resolve the working memory budget from VIDEO_MEMORY_BUDGET_MIB (env or .env).
+
+    Falls back to the module-level constant when the env var is absent or
+    malformed, so existing imports/tests that monkeypatch the constant keep
+    working when no env override is present.
+    """
+    return _env_or_constant("VIDEO_MEMORY_BUDGET_MIB", MAX_MEMORY_BUDGET_BYTES,
+                            _DEFAULT_MEMORY_BUDGET_BYTES,
+                            _DEFAULT_MEMORY_BUDGET_BYTES // (1024 * 1024),
+                            _MIN_BUDGET_MIB, _MAX_BUDGET_MIB)
+
+
+def get_video_max_upload_bytes() -> int:
+    """Resolve the max staged upload bytes from VIDEO_MAX_UPLOAD_MIB (env or .env)."""
+    return _env_or_constant("VIDEO_MAX_UPLOAD_MIB", MAX_UPLOAD_BYTES,
+                            _DEFAULT_UPLOAD_BYTES,
+                            _DEFAULT_UPLOAD_BYTES // (1024 * 1024),
+                            _MIN_UPLOAD_MIB, _MAX_UPLOAD_MIB)
+
+
+def get_video_max_keyframes() -> int:
+    """Resolve the max sampled keyframes from VIDEO_MAX_KEYFRAMES (env or .env)."""
+    if os.getenv("VIDEO_MAX_KEYFRAMES") is not None:
+        return _parse_env_int("VIDEO_MAX_KEYFRAMES", _DEFAULT_MAX_KEYFRAMES,
+                              _MIN_KEYFRAMES, _MAX_KEYFRAMES)
+    return _DEFAULT_MAX_KEYFRAMES
+
+
+def get_video_cuda_memory_budget_bytes() -> int:
+    """Resolve the optional CUDA workspace ceiling from VIDEO_CUDA_MEMORY_BUDGET_MIB."""
+    return _parse_env_int("VIDEO_CUDA_MEMORY_BUDGET_MIB", _DEFAULT_CUDA_BUDGET_MIB,
+                          256, _MAX_BUDGET_MIB) * 1024 * 1024
+
+
+def prefer_gpu() -> bool:
+    """Resolve PREFER_GPU (env or .env); defaults to true."""
+    raw = os.getenv("PREFER_GPU")
+    if raw is None:
+        return True
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def should_prefer_gpu() -> bool:
+    """Alias for :func:`prefer_gpu`; resolves whether CUDA should be primary."""
+    return prefer_gpu()
 
 
 @dataclass(frozen=True)
@@ -63,10 +151,12 @@ def _positive_int(value: int, name: str) -> int:
 
 @contextmanager
 def open_video_source(
-    video_source: Any, *, memory_budget_bytes: int = MAX_MEMORY_BUDGET_BYTES,
+    video_source: Any, *, memory_budget_bytes: int | None = None,
 ) -> Iterator[Tuple[Path, str]]:
     """Stage without cloning uploads; rewind and restore seekable streams."""
-    budget = min(_positive_int(memory_budget_bytes, "memory_budget_bytes"), MAX_MEMORY_BUDGET_BYTES)
+    if memory_budget_bytes is None:
+        memory_budget_bytes = get_video_memory_budget_bytes()
+    budget = min(_positive_int(memory_budget_bytes, "memory_budget_bytes"), get_video_memory_budget_bytes())
     if isinstance(video_source, (str, os.PathLike, StagedVideoUpload)):
         staged = isinstance(video_source, StagedVideoUpload)
         path = video_source.path if staged else Path(video_source)
@@ -88,7 +178,7 @@ def open_video_source(
     # The chunk allowance is separate from the compressed payload itself.
     chunk_size = min(_CHUNK_BYTES, max(1, budget // 8))
     is_buffer = isinstance(payload, (bytes, bytearray, memoryview))
-    limit = min(MAX_UPLOAD_BYTES, budget if is_buffer else budget - chunk_size)
+    limit = min(get_video_max_upload_bytes(), budget if is_buffer else budget - chunk_size)
     oversize = f"Video upload exceeds the {limit}-byte staging limit for this budget."
     suffix = Path(name).suffix
     with tempfile.TemporaryDirectory() as directory:
@@ -248,7 +338,7 @@ def iter_video_frames(
     limit = None if max_frames is None else _positive_int(max_frames, "max_frames")
     path = Path(video_path)
     with _open_capture(path, path.name) as (cap, metadata):
-        size, _, _ = _sampling_plan(metadata, max_dimension, MAX_MEMORY_BUDGET_BYTES, 0, False)
+        size, _, _ = _sampling_plan(metadata, max_dimension, get_video_memory_budget_bytes(), 0, False)
         progress = {"frames_scanned": 0, "sampling_stop_reason": "end_of_stream"}
         for count, item in enumerate(_sample_frames(cap, metadata, size, stride, None, progress), 1):
             yield item
@@ -262,15 +352,21 @@ def extract_keyframes(
     video_source: Any,
     *,
     sample_every_n_frames: int = 1,
-    max_keyframes: int = 120,
+    max_keyframes: int | None = None,
     max_dimension: int | None = 1080,
-    memory_budget_bytes: int = MAX_MEMORY_BUDGET_BYTES,
+    memory_budget_bytes: int | None = None,
     reserve_processing: bool = False,
+    neural_native_scale: int = 0,
 ) -> Dict[str, Any]:
     """Extract sampled BGR frames, optionally reserving the downstream pipeline's workspace."""
-    budget = min(_positive_int(memory_budget_bytes, "memory_budget_bytes"), MAX_MEMORY_BUDGET_BYTES)
+    if memory_budget_bytes is None:
+        memory_budget_bytes = get_video_memory_budget_bytes()
+    budget = min(_positive_int(memory_budget_bytes, "memory_budget_bytes"), get_video_memory_budget_bytes())
     stride = _positive_int(sample_every_n_frames, "sample_every_n_frames")
-    requested = _positive_int(max_keyframes, "max_keyframes")
+    if max_keyframes is None:
+        requested = get_video_max_keyframes()
+    else:
+        requested = _positive_int(max_keyframes, "max_keyframes")
     if budget <= _FIXED_WORKSPACE:
         raise ValueError("Working memory budget is too small for the decoder workspace.")
     with open_video_source(video_source, memory_budget_bytes=budget) as (path, name):
@@ -279,6 +375,20 @@ def extract_keyframes(
             raise ValueError("Video upload leaves too little working memory budget for the decoder.")
         with _open_capture(path, name) as (cap, metadata):
             size, capacity, phases = _sampling_plan(metadata, max_dimension, budget, source_bytes, reserve_processing)
+            neural_workspace = 0
+            if neural_native_scale:
+                scale = _positive_int(neural_native_scale, "neural_native_scale")
+                # The graph may produce 4x pixels even when keyframes are returned at 1x.
+                # Allow for padding/fixed tiles, RGB floats, overlap weights and conversion.
+                pw, ph = (max(128, (edge + 63) // 64 * 64) for edge in size)
+                workspace = 32 * pw * ph * scale ** 2
+                fixed = source_bytes + _FIXED_WORKSPACE + workspace
+                per_sample = 6 * size[0] * size[1] + 4096
+                neural_capacity = (budget - fixed) // per_sample
+                if neural_capacity >= 1:
+                    capacity = min(capacity, neural_capacity)
+                    phases.append((fixed, per_sample))
+                    neural_workspace = workspace
             progress = {"frames_scanned": 0, "sampling_stop_reason": "end_of_stream"}
             keyframes = list(_sample_frames(cap, metadata, size, stride, min(capacity, requested), progress))
 
@@ -288,6 +398,12 @@ def extract_keyframes(
         progress["sampling_stop_reason"] = "memory_budget" if capacity < requested else "max_keyframes"
     retained = sum(item.image_bgr.nbytes for item in keyframes)
     estimated_peak = max(fixed + len(keyframes) * per_sample for fixed, per_sample in phases)
+    if progress["sampling_stop_reason"] == "end_of_stream":
+        total, basis = progress["frames_scanned"], "observed_eof"
+    elif metadata.frame_count and metadata.frame_count >= progress["frames_scanned"]:
+        total, basis = metadata.frame_count, "container_estimate"
+    else:
+        total, basis = None, "unknown"
     return {
         **progress,
         "source_name": name,
@@ -300,6 +416,10 @@ def extract_keyframes(
         "analysis_height": size[1],
         "keyframes": keyframes,
         "keyframe_count": len(keyframes),
+        "coverage_total_frames": total,
+        "coverage_basis": basis,
+        "coverage_ratio": len(keyframes) / total if total else None,
+        "neural_workspace_bytes": neural_workspace,
         "memory_bytes": retained,
         "memory_mb": round(retained / (1024 * 1024), 3),
         "source_buffer_bytes": source_bytes,

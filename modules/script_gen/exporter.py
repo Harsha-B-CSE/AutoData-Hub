@@ -32,7 +32,7 @@ import os
 import re
 import textwrap
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from xml.sax.saxutils import escape as xml_escape
 
@@ -49,6 +49,11 @@ from utils.ast_sandbox import ASTSandboxError, validate_code
 # Output directory
 # ---------------------------------------------------------------------------
 _OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
+REPLAY_INPUT_SUFFIXES = frozenset({
+    ".csv", ".tsv", ".txt", ".xls", ".xlsx", ".xlsm", ".xltx", ".xltm",
+    ".parquet", ".pq", ".feather", ".ft", ".json", ".jsonl", ".ndjson",
+})
+REPLAY_OUTPUT_SUFFIXES = (".csv", ".tsv", ".xlsx", ".parquet", ".feather", ".json", ".jsonl")
 
 
 # ---------------------------------------------------------------------------
@@ -95,31 +100,58 @@ def _ensure_output_dir() -> Path:
     return _OUTPUT_DIR
 
 
-def _deduplicate_imports(snippets: List[str]) -> Tuple[List[str], List[str]]:
-    """
-    Extracts and deduplicates all import lines from code snippets.
+def _replay_suffix(path: str, allowed: Sequence[str] | frozenset[str]) -> str:
+    destination = PureWindowsPath(path)
+    scheme = re.match(r"^[a-z][a-z0-9+.-]*:", path.lstrip(), flags=re.IGNORECASE)
+    if (not path.strip() or "\x00" in path or destination.drive.startswith("\\\\")
+            or (scheme and not re.match(r"^[a-z]:[\\/]", path, flags=re.IGNORECASE))):
+        raise ValueError("Replay requires a local file path, not a URL or network share.")
+    suffix = destination.suffix.lower()
+    if suffix not in allowed:
+        raise ValueError(f"Unsupported replay format {suffix!r}. Expected one of: {', '.join(sorted(allowed))}.")
+    return suffix
 
-    Returns
-    -------
-    (unique_import_lines, body_lines_per_snippet)
-    """
-    seen: set = set()
-    import_lines: List[str] = []
-    body_blocks: List[str] = []
 
-    for snippet in snippets:
-        body_parts: List[str] = []
-        for line in snippet.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("import ") or stripped.startswith("from "):
-                if stripped not in seen:
-                    seen.add(stripped)
-                    import_lines.append(stripped)
-            else:
-                body_parts.append(line)
-        body_blocks.append("\n".join(body_parts).strip())
+def _replay_reader(path: str, delimiter: str | None, encoding: str | None, sheet: str | int) -> str:
+    suffix = _replay_suffix(path, REPLAY_INPUT_SUFFIXES)
+    if suffix in {".csv", ".tsv", ".txt"}:
+        sep = delimiter if delimiter is not None else {".csv": ",", ".tsv": "\t"}.get(suffix)
+        if sep is not None and (not isinstance(sep, str) or len(sep) != 1):
+            raise ValueError("Expected a single delimiter character.")
+        return (f"df = pd.read_csv({path!r}, sep={sep!r}, encoding={str(encoding or 'utf-8')!r}"
+                + (", engine='python'" if sep is None else "") + ")")
+    if suffix in {".xls", ".xlsx", ".xlsm", ".xltx", ".xltm"}:
+        if type(sheet) not in (str, int):
+            raise ValueError("Expected a sheet name or sheet number.")
+        engine = "xlrd" if suffix == ".xls" else "openpyxl"
+        return f"df = pd.read_excel({path!r}, sheet_name={sheet!r}, engine={engine!r})"
+    if suffix in {".parquet", ".pq"}:
+        return f"df = pd.read_parquet({path!r}, engine='pyarrow')"
+    if suffix in {".feather", ".ft"}:
+        return f"df = pd.read_feather({path!r})"
+    if suffix in {".jsonl", ".ndjson"}:
+        return (f"records = pd.read_json({path!r}, lines=True, dtype=False, convert_dates=False, precise_float=True)\n"
+                "df = pd.json_normalize(records.to_dict('records'))")
+    # A Series preserves the distinction between an array of records and a wrapped/single object.
+    return (f"document = pd.read_json({path!r}, typ='series', dtype=False, convert_axes=False, convert_dates=False, precise_float=True)\n"
+            "if isinstance(document.index, pd.RangeIndex):\n"
+            "    records = document.tolist()\n"
+            "else:\n"
+            "    obj = document.to_dict()\n"
+            "    records = next((obj[k] for k in ('data', 'records', 'items', 'results') if isinstance(obj.get(k), list)), [obj])\n"
+            "df = pd.json_normalize(records)")
 
-    return import_lines, body_blocks
+
+def _replay_writer(path: str) -> str:
+    suffix = _replay_suffix(path, REPLAY_OUTPUT_SUFFIXES)
+    writer = {
+        ".csv": "to_csv({path}, index=False)", ".tsv": "to_csv({path}, sep='\\t', index=False)",
+        ".xlsx": "to_excel({path}, index=False, engine='openpyxl')",
+        ".parquet": "to_parquet({path}, index=False, engine='pyarrow')", ".feather": "to_feather({path})",
+        ".json": "to_json({path}, orient='records', date_format='iso', force_ascii=False)",
+        ".jsonl": "to_json({path}, orient='records', lines=True, date_format='iso', force_ascii=False)",
+    }[suffix]
+    return "df." + writer.format(path=repr(path))
 
 
 # ---------------------------------------------------------------------------
@@ -156,8 +188,9 @@ Run: python pipeline.py
         dataset_name: str = "dataset",
         version_chain: Optional[List[str]] = None,
         input_csv_path: str = "input.csv",
-        output_csv_path: str = "output/cleaned_dataset.csv",
+        output_csv_path: str = "cleaned_dataset.csv",
         validate_snippets: bool = True,
+        *, delimiter: str | None = None, encoding: str | None = None, sheet_name: str | int = 0,
     ) -> str:
         """
         Compiles all TransformationActions into a pipeline.py source string.
@@ -171,9 +204,9 @@ Run: python pipeline.py
         version_chain : Optional[List[str]]
             List of version tags in order, e.g. ['v0_raw', 'v1_privacy', 'v2_imputed', 'v3_anomaly'].
         input_csv_path : str
-            Relative path to input CSV for the generated script.
+            Local input path. The suffix selects the reader; the keyword name is retained for callers.
         output_csv_path : str
-            Relative path to output CSV for the generated script.
+            Local output path. The suffix selects the writer; its parent directory must exist.
         validate_snippets : bool
             If True, runs each code snippet through the AST sandbox before inclusion.
 
@@ -184,12 +217,15 @@ Run: python pipeline.py
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         chain_str = " → ".join(map(str, version_chain or [])) or "not recorded"
         input_csv_path, output_csv_path = str(input_csv_path), str(output_csv_path)
+        reader = _replay_reader(input_csv_path, delimiter, encoding, sheet_name)
+        writer = _replay_writer(output_csv_path)
+        if os.path.normcase(os.path.abspath(input_csv_path)) == os.path.normcase(os.path.abspath(output_csv_path)):
+            raise ValueError("Replay input and output must be different files.")
 
         # Sort actions by step_id for deterministic ordering
         sorted_actions = sorted(actions, key=lambda a: a.step_id)
 
-        # Collect valid snippets, grouped by module
-        module_sections: Dict[str, List[Tuple[int, str, str]]] = {}
+        steps = []
         for action in sorted_actions:
             snippet = action.code_snippet.strip()
             if not snippet:
@@ -204,14 +240,7 @@ Run: python pipeline.py
                         f"failed secure pipeline validation: {exc}"
                     ) from exc
 
-            module = action.module
-            if module not in module_sections:
-                module_sections[module] = []
-            module_sections[module].append((action.step_id, action.action_type, snippet))
-
-        # Collect all snippets for import deduplication
-        all_snippets = [s for sections in module_sections.values() for _, _, s in sections]
-        import_lines, body_blocks = _deduplicate_imports(all_snippets)
+            steps.append((action, snippet))
 
         # Build script lines
         lines: List[str] = []
@@ -228,17 +257,14 @@ Run: python pipeline.py
         # Consolidated imports block
         lines.append("# ── IMPORTS ─────────────────────────────────────────────────────")
         lines.append("import pandas as pd")
-        if module_sections:
+        if steps:
             lines.append("import numpy as np")
-        for imp in import_lines:
-            if imp not in ("import pandas as pd", "import numpy as np"):
-                lines.append(imp)
         lines.append("")
         lines.append("")
 
         # Data loading block
         lines.append("# ── DATA LOADING ─────────────────────────────────────────────────")
-        lines.append(f"df = pd.read_csv({input_csv_path!r})")
+        lines.append(reader)
         lines.append(f'print(f"Loaded dataset: {{df.shape[0]}} rows x {{df.shape[1]}} columns")')
         lines.append("")
         lines.append("")
@@ -251,27 +277,26 @@ Run: python pipeline.py
             "anomaly": "MODULE 3 — ENSEMBLE ANOMALY DETECTION",
         }
 
-        # Flatten body blocks back per module
-        module_body_idx = 0
-        for module, section_entries in module_sections.items():
-            display = module_display.get(module, f"MODULE — {module.upper()}")
-            lines.append(f"# ── {_source_label(display)} {'─' * max(0, 65 - len(display))}")
-
-            for step_id, action_type, snippet in section_entries:
-                label = f"Step {step_id}: {action_type.replace('_', ' ').title()}"
-                lines.append(f"# {_source_label(label)}")
-                # Use deduplicated body (no repeated imports)
-                _, body_blocks_local = _deduplicate_imports([snippet])
-                body = body_blocks_local[0].strip()
-                if body:
-                    lines.append(body)
-                lines.append("")
-
+        previous = None
+        for action, snippet in steps:
+            if action.module != previous:
+                display = module_display.get(action.module, f"MODULE — {action.module.upper()}")
+                lines.append(f"# ── {_source_label(display)} {'─' * max(0, 65 - len(display))}")
+                previous = action.module
+            label = f"Step {action.step_id}: {action.action_type.replace('_', ' ').title()}"
+            lines.append(f"# {_source_label(label)}")
+            # Remove only complete, top-level imports already supplied in the header.
+            # Never lift nested imports or change the execution order of ledger steps.
+            body = snippet.splitlines()
+            for node in ast.parse(snippet).body:
+                if isinstance(node, ast.Import) and body[node.lineno - 1] in ("import pandas as pd", "import numpy as np"):
+                    body[node.lineno - 1] = ""
+            lines.extend(body)
             lines.append("")
 
         # Save output
         lines.append("# ── OUTPUT ───────────────────────────────────────────────────────")
-        lines.append(f"df.to_csv({output_csv_path!r}, index=False)")
+        lines.append(writer)
         lines.append(f"print('Cleaned dataset saved to:', {output_csv_path!r})")
         lines.append(f'print(f"Final shape: {{df.shape[0]}} rows x {{df.shape[1]}} columns")')
         lines.append("")
@@ -290,6 +315,8 @@ Run: python pipeline.py
         output_dir: Optional[Union[str, Path]] = None,
         validate_snippets: bool = True,
         output_path: Optional[Union[str, Path]] = None,
+        *, output_csv_path: str = "cleaned_dataset.csv", delimiter: str | None = None,
+        encoding: str | None = None, sheet_name: str | int = 0,
     ) -> DeliverableArtifact:
         """
         Generates and writes pipeline.py to the output directory.
@@ -312,7 +339,7 @@ Run: python pipeline.py
             dataset_name=dataset_name,
             version_chain=version_chain,
             input_csv_path=input_csv_path,
-            output_csv_path="cleaned_dataset.csv",
+            output_csv_path=output_csv_path, delimiter=delimiter, encoding=encoding, sheet_name=sheet_name,
             validate_snippets=validate_snippets,
         )
 
@@ -780,6 +807,8 @@ def export_pipeline_script(
     output_dir: Optional[Union[str, Path]] = None,
     output_path: Optional[Union[str, Path]] = None,
     validate_snippets: bool = True,
+    *, output_csv_path: str = "cleaned_dataset.csv", delimiter: str | None = None,
+    encoding: str | None = None, sheet_name: str | int = 0,
 ) -> DeliverableArtifact:
     """
     Generates and saves the standalone pipeline.py cleaning script.
@@ -793,7 +822,7 @@ def export_pipeline_script(
     version_chain : Optional[List[str]]
         Dataset version progression labels.
     input_csv_path : str
-        Path to input CSV embedded in the generated script.
+        Local input path embedded in the script; its suffix selects the file format.
     output_dir : Optional[Union[str, Path]]
         Directory to save the pipeline script. Defaults to DatasetManager().get_output_dir().
     output_path : Optional[Union[str, Path]]
@@ -822,6 +851,7 @@ def export_pipeline_script(
         version_chain=version_chain,
         input_csv_path=input_csv_path,
         output_path=target_file,
+        output_csv_path=output_csv_path, delimiter=delimiter, encoding=encoding, sheet_name=sheet_name,
         validate_snippets=validate_snippets,
     )
 

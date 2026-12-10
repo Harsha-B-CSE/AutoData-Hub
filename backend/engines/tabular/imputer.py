@@ -1,7 +1,8 @@
 from typing import Dict, Any, List, Optional, Tuple, Union
 import pandas as pd
 import numpy as np
-from sklearn.impute import KNNImputer
+
+from modules.imputation.imputer import ImputationStrategy, MissingValueImputer
 
 def get_column_imputation_details(
     df: pd.DataFrame,
@@ -154,18 +155,43 @@ def impute_missing_values(
                 c_val = col_override.get("constant_value", cat_constant_value)
                 res_df[col] = res_df[col].fillna(c_val)
 
-    # Global KNN Imputation for any remaining numerical missing fields if selected
-    if numerical_strategy == "knn":
-        num_cols = res_df.select_dtypes(include=[np.number]).columns.tolist()
+    # Global multi-column imputation delegated to modules.imputation.MissingValueImputer
+    if numerical_strategy in {"knn", "auto_cv", "mice_ridge", "mice_rf"}:
+        strategy_map = {
+            "knn": ImputationStrategy.KNN,
+            "auto_cv": ImputationStrategy.AUTO_CV,
+            "mice_ridge": ImputationStrategy.MICE_RIDGE,
+            "mice_rf": ImputationStrategy.MICE_RF,
+        }
+        num_cols = [
+            c for c in res_df.columns
+            if pd.api.types.is_numeric_dtype(res_df[c]) and not pd.api.types.is_bool_dtype(res_df[c])
+        ]
         num_with_na = [c for c in num_cols if res_df[c].isna().any()]
-        if num_with_na and len(num_cols) >= 2:
+        if num_with_na:
             try:
-                imputer = KNNImputer(n_neighbors=knn_neighbors)
-                res_df[num_cols] = imputer.fit_transform(res_df[num_cols])
+                shared_imputer = MissingValueImputer(
+                    default_strategy=strategy_map[numerical_strategy],
+                    n_neighbors=knn_neighbors,
+                    high_missing_threshold=1.0,
+                    drop_high_missing=False,
+                )
+                imp_res = shared_imputer.impute(
+                    res_df[num_cols],
+                    strategy=strategy_map[numerical_strategy],
+                )
+                if imp_res.transformed_df is not None:
+                    for col in num_cols:
+                        if col in imp_res.transformed_df.columns:
+                            res_df[col] = imp_res.transformed_df[col]
             except Exception:
-                # Fallback to median on failure
-                for c in num_with_na:
-                    res_df[c] = res_df[c].fillna(res_df[c].median())
+                pass
+            # Residual fallback for all-NaN columns
+            for c in num_with_na:
+                if res_df[c].isna().any():
+                    med = res_df[c].median()
+                    fill_v = float(med) if pd.notna(med) else num_constant_value
+                    res_df[c] = res_df[c].fillna(fill_v)
 
     if return_metadata:
         return res_df, {"columns": details}
