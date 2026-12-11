@@ -5,9 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from core.model_registry import ExecutionTier, ModelMeta, ModelRegistry
+from utils.setup_voice_models import MODEL_NAME
 
 
 def _isolated_registry(monkeypatch, home_dir: Path, work_dir: Path) -> None:
@@ -26,17 +25,13 @@ def test_dual_path_resolution_checks_storage_and_all_os_caches(tmp_path: Path, m
     _isolated_registry(monkeypatch, home_dir, work_dir)
 
     # Local zero-byte files must not promote to SOTA_NEURAL
-    for rel in (
-        "storage/models/voice/deepfilternet3.onnx",
-        "storage/models/voice/mp_senet.safetensors",
-        "storage/models/vision/nafnet.onnx",
-    ):
-        zero_file = work_dir / rel
-        zero_file.parent.mkdir(parents=True, exist_ok=True)
-        zero_file.write_bytes(b"")
+    zero_file = work_dir / "storage/models/vision/nafnet.onnx"
+    zero_file.parent.mkdir(parents=True, exist_ok=True)
+    zero_file.write_bytes(b"")
 
-    assert ModelRegistry.resolve_tier("deepfilternet3") is ExecutionTier.CLASSICAL_FALLBACK
-    assert ModelRegistry.resolve_tier("mp_senet") is ExecutionTier.CLASSICAL_FALLBACK
+    assert set(ModelRegistry.list_by_modality("voice")) == {MODEL_NAME.lower()}
+    assert ModelRegistry.get_meta(MODEL_NAME).required_pkg == "clearvoice"
+    assert ModelRegistry.resolve_tier(MODEL_NAME) is ExecutionTier.UNAVAILABLE
     assert ModelRegistry.resolve_tier("nafnet") is ExecutionTier.CLASSICAL_FALLBACK
 
     # Non-empty local storage weights promote cleanly
@@ -44,23 +39,18 @@ def test_dual_path_resolution_checks_storage_and_all_os_caches(tmp_path: Path, m
     (work_dir / "storage/models/vision/restormer.onnx").write_bytes(b"restormer-weights")
     assert ModelRegistry.resolve_tier("restormer") is ExecutionTier.SOTA_NEURAL
 
-    # Verify all three OS user cache locations when storage/models/ is empty/0-byte
-    cache_specs = [
-        ("deepfilternet3", home_dir / ".cache" / "deepfilternet" / "DeepFilterNet3" / "dfnet3.onnx"),
-        ("mp_senet", home_dir / ".cache" / "torch" / "hub" / "checkpoints" / "mp_senet.safetensors"),
-        ("nafnet", home_dir / ".cache" / "autodata_hub" / "vision" / "nafnet.onnx"),
-    ]
-    for model_key, cache_file in cache_specs:
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-        cache_file.write_bytes(b"valid-cached-weight-bytes")
-        assert ModelRegistry.resolve_weight_path(model_key) == cache_file
-        assert ModelRegistry.resolve_tier(model_key) is ExecutionTier.SOTA_NEURAL
+    # A vision model in the OS user cache still wins over an empty local placeholder.
+    cache_file = home_dir / ".cache" / "autodata_hub" / "vision" / "nafnet.onnx"
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_bytes(b"valid-cached-weight-bytes")
+    assert ModelRegistry.resolve_weight_path("nafnet") == cache_file
+    assert ModelRegistry.resolve_tier("nafnet") is ExecutionTier.SOTA_NEURAL
 
 
 def test_empty_os_cache_directory_stays_classical_fallback(tmp_path: Path, monkeypatch):
     meta = ModelMeta(
         name="custom_test",
-        modality="voice",
+        modality="vision",
         local_path=tmp_path / "missing.onnx",
         user_cache_dir=tmp_path / "cache_with_zero_byte",
         pkg_name="onnxruntime",

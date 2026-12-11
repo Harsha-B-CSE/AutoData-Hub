@@ -322,10 +322,10 @@ def _render_image_workspace(image_dataset: dict) -> None:
 
 
 def _render_voice_workspace(uploaded_file: dict | None) -> None:
-    """Render the dual-tier audio and speech enhancement workspace."""
+    """Render the shared file and microphone recording workspace."""
     from ui.tabs_voice.main_layout import render_voice_app
 
-    st.title("🎙️ Dual-Tier Audio & Speech Enhancement Engine")
+    st.title("🎙️ Voice & Speech Enhancement")
     render_voice_app(uploaded_file)
 
 
@@ -364,7 +364,7 @@ def _render_landing_page(active_modality: str = "tabular") -> None:
                             -webkit-background-clip:text;-webkit-text-fill-color:transparent;
                             background-clip:text;margin-bottom:1rem;">Voice Workspace</div>
                 <div style="font-size:1.1rem;color:{COLORS['text_muted']};">
-                    Upload WAV, MP3, FLAC, OGG, or M4A audio from the sidebar.
+                    Upload an audio file or select Microphone recording in the sidebar.
                 </div>
             </div>
             """,

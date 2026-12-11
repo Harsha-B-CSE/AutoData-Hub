@@ -5,15 +5,10 @@
 # CPU ONNX Runtime for portable neural image restoration.
 onnxruntime==1.31.1
 
-# CPU-capable PyTorch/TorchAudio for neural voice models and polyphase resampling.
+# Keep ClearVoice's torch, torchvision and torchaudio on the same CPU release.
 torch==2.10.0+cpu
+torchvision==0.25.0+cpu
 torchaudio==2.10.0+cpu
 
-# DeepFilterNet3 weight download + runtime (df.enhance.init_df).
-deepfilternet==0.5.1
-
-# Hugging Face Hub client for resumable voice weight downloads.
-huggingface_hub>=0.24.0,<1.0
-
-# Fallback HTTP client for weight downloads when huggingface_hub is unavailable.
-requests>=2.31.0,<3.0
+# No NumPy 1.x wheels for 3.13; use AUTODATA_VOICE_PYTHON on a 3.13 host.
+clearvoice==0.1.2; python_version < "3.13"

@@ -124,57 +124,11 @@ def _clear_workspace_data() -> None:
         "image_export_zip_bytes",
         "image_member_selector",
         "voice_source_fingerprint",
-        "voice_raw_audio",
-        "voice_raw_sample_rate",
-        "voice_source_metadata",
-        "voice_enhanced_audio",
-        "voice_enhanced_sample_rate",
+        "voice_loaded_audio",
         "voice_transform_result",
-        "voice_module_result",
-        "voice_processing_mode",
-        "voice_attenuation_db",
-        "voice_bandwidth_extension",
-        "voice_input_source",
-        "voice_live_attenuation_db",
-        "voice_live_boost_db",
-        "voice_boost_db",
-        "voice_execution_mode",
-        "voice_tuned_audio",
-        "voice_tuned_sample_rate",
-        "voice_tuner_low_db",
-        "voice_tuner_mid_db",
-        "voice_tuner_high_db",
-        "voice_studio_preset",
-        "voice_studio_highpass",
-        "voice_studio_highpass_enabled",
-        "voice_studio_low_shelf_freq",
-        "voice_studio_low_mid_gain",
-        "voice_studio_low_mid_freq",
-        "voice_studio_low_mid_q",
-        "voice_studio_mid_freq",
-        "voice_studio_mid_q",
-        "voice_studio_presence_gain",
-        "voice_studio_presence_freq",
-        "voice_studio_presence_q",
-        "voice_studio_high_shelf_freq",
-        "voice_studio_deess_enabled",
-        "voice_studio_deess_threshold",
-        "voice_studio_deess_amount",
-        "voice_studio_deess_attack",
-        "voice_studio_deess_release",
-        "voice_studio_deess_knee",
-        "voice_studio_comp_enabled",
-        "voice_studio_comp_ratio",
-        "voice_studio_comp_threshold",
-        "voice_studio_comp_knee",
-        "voice_studio_comp_attack",
-        "voice_studio_comp_release",
-        "voice_studio_comp_makeup",
-        "voice_studio_sat_type",
-        "voice_studio_sat_drive",
-        "voice_studio_limiter_ceiling",
+        "voice_enhancement_error",
+        "voice_recording",
         "voice_export_sample_rate",
-        "voice_export_bit_depth",
         "voice_export_format",
         "video_source_fingerprint",
         "video_transform_result",
@@ -228,11 +182,12 @@ def _activate_image_dataset(payload: bytes, filename: str, upload_id: str) -> No
     st.session_state["active_modality"] = "image"
 
 
-def _activate_voice_dataset(payload: bytes, filename: str) -> None:
+def _activate_voice_dataset(payload: bytes, filename: str, upload_id: str) -> None:
     """Persist an audio upload without entering the tabular pipeline."""
     _clear_workspace_data()
     extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     st.session_state["voice_dataset"] = {
+        "upload_id": upload_id,
         "filename": filename,
         "extension": extension,
         "bytes": payload,
@@ -280,7 +235,7 @@ def render_sidebar_ingestion(
             "**Choose when:**\n"
             "- **📊 Tabular:** Structured tables (CSV, Excel, Parquet, SQL) — Health Audit, PII Firewall, Imputation, Anomaly Ensemble, and `pipeline.py` Export.\n"
             "- **🖼️ Image:** Photos or image ZIP archives — Focus/Sharpness triage, Dual-Tier OpenCV/ONNX Restoration, White Balance/CDL Color Grading, and Letterbox Export.\n"
-            "- **🎙️ Voice / Audio:** Speech recordings or live mic — DeepFilterNet3/STFT Denoising, MP-SENet 48 kHz Enhancement, Smart EQ/Dynamics Tuner, and Broadcast Export.\n"
+            "- **🎙️ Voice / Audio:** Upload a file or record a clip, then enhance speech with MossFormer2_SE_48K and export the mastered audio.\n"
             "- **📹 Video Media:** Clips (MP4/MOV/AVI/MKV/WEBM) — Keyframe Extraction, HSV Scene Cuts, Optical Flow Blur Diagnostics, EMA Color Stabilization, Optional Neural Restoration, and 1080p MP4 Export.\n\n"
             "**Caution:** Switching modalities clears the active uploaded session state to avoid cross-type contamination."
         ),
@@ -290,6 +245,7 @@ def render_sidebar_ingestion(
         st.session_state.pop("file_uploader_tabular", None)
         st.session_state.pop("file_uploader_image", None)
         st.session_state.pop("file_uploader_voice", None)
+        st.session_state.pop("voice_input_source", None)
         st.session_state.pop("file_uploader_video", None)
         st.session_state["active_modality"] = selected_modality
         st.rerun()
@@ -329,6 +285,15 @@ def render_sidebar_ingestion(
         return
 
     if selected_modality == "voice":
+        source = st.radio(
+            "Voice Input Source",
+            options=["file", "microphone"],
+            format_func={"file": "Audio file", "microphone": "Microphone recording"}.__getitem__,
+            key="voice_input_source",
+            help="Both inputs use the same processor. A microphone clip is enhanced only after you stop recording and select Run.",
+        )
+        if source == "microphone":
+            return
         uploaded = st.file_uploader(
             "Upload voice or audio file",
             type=VOICE_UPLOAD_TYPES,
@@ -351,12 +316,14 @@ def render_sidebar_ingestion(
             else "voice"
         )
         if detected != "voice":
+            st.session_state["voice_dataset"] = None
+            st.session_state["processed_voice_fingerprint"] = None
             st.error("The selected file is not a supported voice/audio asset.")
             return
         upload_identity = f"voice:{uploaded.file_id}:{uploaded.name}:{uploaded.size}"
         if st.session_state.get("processed_voice_fingerprint") != upload_identity:
             with st.spinner(f"Loading {uploaded.name}..."):
-                _activate_voice_dataset(uploaded.getvalue(), uploaded.name)
+                _activate_voice_dataset(uploaded.getvalue(), uploaded.name, upload_identity)
                 st.session_state["processed_voice_fingerprint"] = upload_identity
                 st.session_state["voice_uploader_had_file"] = True
             st.rerun()
@@ -656,6 +623,9 @@ def _render_image_panel() -> None:
 
 
 def _render_voice_panel() -> None:
+    if st.session_state.get("voice_input_source") == "microphone":
+        st.caption("Microphone clips are recorded in the workspace.")
+        return
     asset = st.session_state.get("voice_dataset")
     if not asset:
         st.markdown(

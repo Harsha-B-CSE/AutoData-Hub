@@ -10,7 +10,6 @@ from streamlit.testing.v1 import AppTest
 
 from core.schema_inference import ModuleResult, TransformResult
 from modules.voice.audio_loader import encode_wav_bytes
-from modules.voice.studio_tuner import CUSTOM_PRESET
 
 
 def _check_guide(guide, pane):
@@ -64,17 +63,11 @@ def test_tabular_guides_include_ingestion_and_result_previews():
     ))
 
 
-def test_raw_voice_and_custom_tuner_guides_precede_status_and_controls():
+def test_voice_guides_precede_processing_status_and_controls():
     audio = encode_wav_bytes(np.zeros(1600, dtype=np.float32), 16_000)
     app = _media_layout("voice", "voice.wav", audio)
-    app.session_state["voice_studio_preset"] = CUSTOM_PRESET
-    _check_tabs(app.run(), (
-        "Telemetry", "Neural Enhancer & Booster", "Smart Tuner", "Export Studio",
-        "Five-Band EQ", "Dynamics", "Harmonics & Ceiling",
-    ))
-    for tab in app.tabs:
-        if tab.label.endswith(("Smart Tuner", "Export Studio")):
-            assert "decoded" in tab.info[0].value.lower()
+    _check_tabs(app.run(), ("Speech Enhancement", "Telemetry", "Export Studio"))
+    assert not app.download_button and not app.success
 
 
 def test_image_guides():
@@ -98,10 +91,10 @@ def test_video_result_guides(tmp_path, monkeypatch):
     _check_tabs(app, ("Keyframes & Scene Cuts", "Temporal Blur", "EMA Color Grading", "Export Studio"))
 
 
-def test_live_voice_guide_is_first_even_without_webrtc(monkeypatch):
-    monkeypatch.setattr("ui.tabs_voice.tab_live_webrtc.WEBRTC_AVAILABLE", False)
-    app = AppTest.from_string(
-        "from ui.tabs_voice.tab_live_webrtc import render_tab_live_webrtc\nrender_tab_live_webrtc()"
-    ).run()
+def test_recording_guide_precedes_the_microphone_widget():
+    app = _media_layout("voice", "unused.wav", b"")
+    app.session_state["voice_input_source"] = "microphone"
+    app.run()
     assert not app.exception
-    _check_guide(app.main[0], "Live Microphone Stream")
+    _check_guide(app.main[0], "Microphone Recording")
+    assert app.audio_input[0].sample_rate == 48_000

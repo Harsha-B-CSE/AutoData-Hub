@@ -16,10 +16,8 @@ from modules.image.sharpness_evaluator import (
     evaluate_tenengrad,
 )
 from modules.voice.audio_metrics import compute_sisdr, evaluate_audio_telemetry
-from modules.voice.booster import (
-    apply_quality_booster,
-    calculate_true_peak_dbfs,
-)
+from modules.voice.booster import calculate_true_peak_dbfs
+from modules.voice.studio_tuner import apply_studio_mastering_chain
 from ui.tabs_image.common import decode_image_bytes
 
 
@@ -121,11 +119,11 @@ def test_uniform_flat_canvas_has_finite_zero_sharpness():
     assert metrics["status"] == "BLURRY"
 
 
-def test_silent_audio_metrics_and_booster_are_finite():
+def test_silent_audio_metrics_and_mastering_are_finite():
     silent = np.zeros(16_000, dtype=np.float32)
 
     telemetry = evaluate_audio_telemetry(silent, sample_rate=16_000)
-    boosted = apply_quality_booster(silent, sr=16_000, boost_db=12.0)
+    mastered, mastering = apply_studio_mastering_chain(silent, sr=16_000)
 
     assert compute_sisdr(silent, silent) == pytest.approx(0.0, abs=1e-12)
     for metric in (
@@ -142,7 +140,9 @@ def test_silent_audio_metrics_and_booster_are_finite():
         assert np.isfinite(telemetry[metric]), metric
     assert telemetry["clipping_ratio"] == 0.0
     assert telemetry["true_peak_dbfs"] == -120.0
-    assert np.array_equal(boosted, silent)
+    assert np.array_equal(mastered, silent)
+    assert mastering["applied_gain_db"] == 0.0
+    assert mastering["output_levels"]["lufs"] == -120.0
 
     # SI-SDR must be invariant to a constant DC offset after zero-mean centering.
     indices = np.arange(16_000, dtype=np.float32)
@@ -150,22 +150,18 @@ def test_silent_audio_metrics_and_booster_are_finite():
     assert compute_sisdr(tone, tone + 0.35) > 100.0
 
 
-def test_clipped_square_wave_is_soft_saturated_below_true_peak_ceiling():
+def test_already_clipped_square_wave_is_mastered_without_claiming_reconstruction():
     samples = np.arange(16_000)
     clipped_square = np.where((samples // 20) % 2 == 0, 1.0, -1.0).astype(
         np.float32
     )
 
     telemetry = evaluate_audio_telemetry(clipped_square, sample_rate=16_000)
-    boosted = apply_quality_booster(
-        clipped_square,
-        sr=16_000,
-        boost_db=12.0,
-        target_peak_dbfs=-0.5,
-    )
+    mastered, mastering = apply_studio_mastering_chain(clipped_square, sr=16_000)
 
     assert telemetry["clipping_ratio"] == pytest.approx(1.0)
-    assert np.all(np.isfinite(boosted))
-    assert not np.array_equal(boosted, clipped_square)
-    assert float(np.max(np.abs(boosted))) < 1.0
-    assert calculate_true_peak_dbfs(boosted, 16_000) <= -0.49
+    assert mastered.shape == clipped_square.shape
+    assert np.all(np.isfinite(mastered))
+    assert mastering["applied_gain_db"] < 0.0
+    assert float(np.max(np.abs(mastered))) < 1.0
+    assert calculate_true_peak_dbfs(mastered, 16_000, oversample_factor=32) <= -1.0

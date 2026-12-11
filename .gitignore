@@ -67,6 +67,7 @@ output/
 
 # Optional neural image-restoration weights (provision separately)
 /models/image_restoration/
+/storage/models/voice/checkpoints/
 *.onnx
 *.pth
 *.pt

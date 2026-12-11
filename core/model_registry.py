@@ -2,7 +2,7 @@
 
 Acts as the single source of truth for neural assets across workspace storage
 (``storage/models/<modality>/``) and OS user environment caches (``~/.cache/``),
-enforcing deterministic graceful degradation to classical fallback tiers.
+reporting unavailable voice assets separately from classical image/video fallback.
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from utils import setup_voice_models as voice_models
+
 
 _INITIAL_HOME = Path.home()
 _INITIAL_USER_CACHE = _INITIAL_HOME / ".cache"
@@ -24,6 +26,7 @@ class ExecutionTier(Enum):
 
     SOTA_NEURAL = "sota_neural"
     CLASSICAL_FALLBACK = "classical_fallback"
+    UNAVAILABLE = "unavailable"
 
 
 @dataclass(frozen=True)
@@ -56,21 +59,13 @@ class ModelRegistry:
 
     REGISTRY: Dict[str, ModelMeta] = {
         # Voice Engines
-        "deepfilternet3": ModelMeta(
-            name="DeepFilterNet3",
+        voice_models.MODEL_NAME.lower(): ModelMeta(
+            name=voice_models.MODEL_NAME,
             modality="voice",
-            local_path=BASE_DIR / "voice" / "deepfilternet3.onnx",
-            user_cache_dir=USER_HOME / "deepfilternet",
-            pkg_name="df",
-            description="ERB Complex Speech Denoising",
-        ),
-        "mp_senet": ModelMeta(
-            name="MP-SENet",
-            modality="voice",
-            local_path=BASE_DIR / "voice" / "mp_senet.safetensors",
-            user_cache_dir=USER_HOME / "torch" / "hub" / "checkpoints",
-            pkg_name="safetensors",
-            description="Phase-Aligned 48kHz Bandwidth Extension",
+            local_path=BASE_DIR / "voice" / voice_models.CHECKPOINT_DIR / voice_models.CHECKPOINT,
+            user_cache_dir=Path.home() / voice_models.USER_CACHE_DIR / voice_models.CHECKPOINT_DIR,
+            pkg_name="clearvoice",
+            description="Full-band 48 kHz speech enhancement; requires a verified checkpoint",
         ),
         # Computer Vision Engines
         "nafnet": ModelMeta(
@@ -129,6 +124,12 @@ class ModelRegistry:
         if not meta:
             return None
 
+        if meta.modality == "voice":
+            try:
+                return voice_models.require_voice_checkpoint()
+            except RuntimeError:
+                return None
+
         project_root = Path(__file__).resolve().parents[1]
 
         # Path 1: Local Project Workspace Storage (`storage/models/<modality>/...`)
@@ -160,25 +161,6 @@ class ModelRegistry:
                         return candidate
                 except OSError:
                     continue
-        elif meta.modality == "voice":
-            env_dir = os.getenv("AUTODATA_VOICE_MODEL_DIR") or os.getenv("AUTODATA_VOICE_MODELS_DIR")
-            runtime_dir = (
-                Path(env_dir).expanduser().resolve()
-                if env_dir
-                else project_root / "models" / "voice"
-            )
-            voice_candidates = [meta.local_path.name]
-            if str(model_key).lower() == "deepfilternet3":
-                voice_candidates.extend(["dfnet3.onnx", "deepfilternet3.pt", "deepfilternet3.torchscript"])
-            elif str(model_key).lower() == "mp_senet":
-                voice_candidates.extend(["mp_senet.onnx", "voicefixer.onnx", "mp_senet.pt"])
-            for filename in voice_candidates:
-                candidate = runtime_dir / filename
-                try:
-                    if candidate.is_file() and candidate.stat().st_size > 0:
-                        return candidate
-                except OSError:
-                    continue
 
         # Path 3: OS User Environment Cache (`~/.cache/...`)
         cache_dir = cls._resolve_user_cache_dir(meta)
@@ -194,18 +176,13 @@ class ModelRegistry:
 
     @classmethod
     def resolve_tier(cls, model_key: str) -> ExecutionTier:
-        """Dual-Path Lookup Strategy.
-
-        1. Checks project workspace storage (``storage/models/<modality>/``)
-        2. Checks OS environment cache directory (``~/.cache/``)
-        Returns ``ExecutionTier.SOTA_NEURAL`` if non-empty weights exist in either
-        location, otherwise gracefully returns ``ExecutionTier.CLASSICAL_FALLBACK``.
-        """
-        return (
-            ExecutionTier.SOTA_NEURAL
-            if cls.resolve_weight_path(model_key) is not None
-            else ExecutionTier.CLASSICAL_FALLBACK
-        )
+        """Report asset readiness, not proof of inference. Voice has no fallback engine."""
+        if cls.resolve_weight_path(model_key) is not None:
+            return ExecutionTier.SOTA_NEURAL
+        meta = cls.get_meta(model_key)
+        if meta is not None and meta.modality == "voice":
+            return ExecutionTier.UNAVAILABLE
+        return ExecutionTier.CLASSICAL_FALLBACK
 
     @classmethod
     def check_onnxruntime_isolation(cls) -> Dict[str, Any]:

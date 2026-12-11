@@ -7,10 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import streamlit as st
 
 from modules.voice.audio_loader import encode_wav_bytes
-from modules.voice.device_manager import resolve_execution_device
 
 
 def uploaded_audio_name(uploaded_file: Any) -> str:
@@ -32,17 +30,18 @@ def uploaded_audio_bytes(uploaded_file: Any) -> bytes:
 
 
 def audio_fingerprint(uploaded_file: Any) -> str:
+    upload_id = (
+        uploaded_file.get("upload_id") if isinstance(uploaded_file, dict)
+        else getattr(uploaded_file, "file_id", None)
+    )
+    if upload_id:
+        return str(upload_id)
     payload = uploaded_audio_bytes(uploaded_file)
     name = uploaded_audio_name(uploaded_file)
     digest = hashlib.sha256()
     digest.update(name.encode("utf-8", errors="replace"))
     digest.update(payload)
     return digest.hexdigest()
-
-
-@st.cache_resource(show_spinner=False)
-def cached_device_context() -> dict:
-    return resolve_execution_device()
 
 
 def player_wav(audio_signal: np.ndarray, sample_rate: int) -> bytes:

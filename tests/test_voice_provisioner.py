@@ -1,340 +1,149 @@
-"""Unit tests for voice model provisioner (utils/setup_voice_models.py).
-
-All network access is mocked; tests run against isolated tmp_path directories.
-No real downloads occur.
-"""
+"""Offline tests for the exact ClearVoice worker layout and trusted asset boundary."""
 
 from __future__ import annotations
 
+import hashlib
 from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
-import subprocess
 import sys
 
 import pytest
 
-from utils.setup_voice_models import (
-    DEEPFILTERNET3_RELEASE_URL,
-    MP_SENET_CONFIG_URL,
-    MP_SENET_WEIGHTS_URL,
-    MIN_WEIGHT_BYTES,
-    ONNX_MAGIC,
-    _download_with_retries,
-    _find_deepfilternet_cache,
-    _validate_onnx,
-    _validate_safetensors,
-    provision_voice_models,
-)
+from core.model_registry import ExecutionTier, ModelRegistry
+from utils import setup_models, setup_voice_models as voice
 
 
-class _FakeResponse:
-    """Minimal urlopen-compatible fake response."""
-
-    def __init__(self, payload: bytes, status: int = 200):
-        self._payload = BytesIO(payload)
-        self.status = status
-
-    def read(self, n: int = -1) -> bytes:
-        return self._payload.read(n)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
-def _make_onnx_payload(size: int = MIN_WEIGHT_BYTES + 1000) -> bytes:
-    return ONNX_MAGIC + b"\x00" * (size - len(ONNX_MAGIC))
-
-
-def _make_safetensors_payload(size: int = MIN_WEIGHT_BYTES + 1000) -> bytes:
-    header_len = 40
-    header = header_len.to_bytes(8, "little") + b'{"tensors": {}}'
-    return header + b"\x00" * (size - len(header))
-
-
-def _monkeypatch_urlopen(monkeypatch, payload_map: dict[str, bytes]) -> None:
-    """Replace urllib.request.urlopen with a fake keyed by URL."""
-
-    def fake_urlopen(request, timeout=120):
-        url = request.full_url if hasattr(request, "full_url") else str(request)
-        if url in payload_map:
-            return _FakeResponse(payload_map[url])
-        raise FileNotFoundError(f"no mock for URL: {url}")
-
-    import utils.setup_voice_models as svm
-
-    monkeypatch.setattr(svm, "urlopen", fake_urlopen)
-
-
-def test_validate_onnx_accepts_valid_rejects_empty(tmp_path: Path):
-    valid = tmp_path / "valid.onnx"
-    valid.write_bytes(_make_onnx_payload())
-    assert _validate_onnx(valid) is True
-
-    empty = tmp_path / "empty.onnx"
-    empty.write_bytes(b"")
-    assert _validate_onnx(empty) is False
-
-    bad_magic = tmp_path / "bad.onnx"
-    bad_magic.write_bytes(b"\x00\x00\x00\x00\x00\x00" + b"\x00" * 1000)
-    assert _validate_onnx(bad_magic) is False
-
-
-def test_validate_safetensors_accepts_valid_rejects_empty(tmp_path: Path):
-    valid = tmp_path / "valid.safetensors"
-    valid.write_bytes(_make_safetensors_payload())
-    assert _validate_safetensors(valid) is True
-
-    empty = tmp_path / "empty.safetensors"
-    empty.write_bytes(b"")
-    assert _validate_safetensors(empty) is False
-
-    small = tmp_path / "small.safetensors"
-    small.write_bytes(b"\x00\x00\x00\x00")
-    assert _validate_safetensors(small) is False
-
-
-def test_provision_voice_models_fresh_downloads_both_models(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Fresh device: empty cache -> downloads valid ONNX + safetensors."""
-    target_dir = tmp_path / "voice"
-    _monkeypatch_urlopen(
-        monkeypatch,
-        {
-            DEEPFILTERNET3_RELEASE_URL: _make_onnx_payload(),
-            MP_SENET_WEIGHTS_URL: _make_safetensors_payload(),
-            MP_SENET_CONFIG_URL: b'{"sample_rate": 16000}',
-        },
-    )
-
-    results = provision_voice_models(target_dir, force=False)
-
-    df = results["deepfilternet3"]
-    assert df["status"] == "[DOWNLOADED]"
-    assert Path(df["file"]).is_file()
-    assert _validate_onnx(Path(df["file"]))
-
-    mp = results["mp_senet"]
-    assert mp["status"] == "[DOWNLOADED]"
-    assert Path(mp["file"]).is_file()
-    assert _validate_safetensors(Path(mp["file"]))
-
-    # No leftover temp files
-    tmp_files = list(target_dir.glob("*.tmp"))
-    assert tmp_files == []
-
-
-def test_provision_voice_models_skips_existing_valid_weights(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Existing valid weights are skipped unless force=True."""
-    target_dir = tmp_path / "voice"
-    target_dir.mkdir(parents=True)
-
-    df_dest = target_dir / "deepfilternet3.onnx"
-    df_dest.write_bytes(_make_onnx_payload())
-    mp_dest = target_dir / "mp_senet.safetensors"
-    mp_dest.write_bytes(_make_safetensors_payload())
-
-    # No URL mocks — if provisioner tries to download, the test fails.
-    results = provision_voice_models(target_dir, force=False)
-
-    assert results["deepfilternet3"]["status"] == "[CACHED]"
-    assert results["mp_senet"]["status"] == "[CACHED]"
-
-    # force=True re-downloads
-    _monkeypatch_urlopen(
-        monkeypatch,
-        {
-            DEEPFILTERNET3_RELEASE_URL: _make_onnx_payload(),
-            MP_SENET_WEIGHTS_URL: _make_safetensors_payload(),
-            MP_SENET_CONFIG_URL: b'{"sample_rate": 16000}',
-        },
-    )
-    results_forced = provision_voice_models(target_dir, force=True)
-    assert results_forced["deepfilternet3"]["status"] == "[DOWNLOADED]"
-    assert results_forced["mp_senet"]["status"] == "[DOWNLOADED]"
-
-
-def test_provision_voice_models_corrupt_download_rejected_and_cleaned(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Corrupt/zero-byte download is rejected; no partial files left behind."""
-    target_dir = tmp_path / "voice"
-    _monkeypatch_urlopen(
-        monkeypatch,
-        {
-            DEEPFILTERNET3_RELEASE_URL: b"",  # zero-byte ONNX
-            MP_SENET_WEIGHTS_URL: _make_safetensors_payload(),
-            MP_SENET_CONFIG_URL: b'{"sample_rate": 16000}',
-        },
-    )
-
-    results = provision_voice_models(target_dir, force=False)
-
-    assert results["deepfilternet3"]["status"].startswith("[FAILED")
-    assert not (target_dir / "deepfilternet3.onnx").exists()
-    assert not list(target_dir.glob("*.tmp")), "temp file must be cleaned up"
-
-
-def test_provision_voice_models_network_error_structured_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Offline/network error -> structured failure, no crash, Tier-1 fallback preserved."""
-    target_dir = tmp_path / "voice"
-
-    def boom(_request, timeout=120):
-        raise OSError("network unreachable")
-
-    import utils.setup_voice_models as svm
-
-    monkeypatch.setattr(svm, "urlopen", boom)
-
-    results = provision_voice_models(target_dir, force=False)
-
-    assert results["deepfilternet3"]["status"].startswith("[FAILED")
-    assert results["mp_senet"]["status"].startswith("[FAILED")
-    # No files written on failure
-    assert not (target_dir / "deepfilternet3.onnx").exists()
-    assert not (target_dir / "mp_senet.safetensors").exists()
-
-
-def test_find_deepfilternet_cache_recursive_search(tmp_path: Path, monkeypatch):
-    """Cache lookup recurses into ~/.cache/deepfilternet subdirectories."""
-    cache_root = tmp_path / "home" / ".cache" / "deepfilternet"
-    nested = cache_root / "DeepFilterNet3" / "subdir"
-    nested.mkdir(parents=True)
-    weight = nested / "dfnet3.onnx"
-    weight.write_bytes(_make_onnx_payload())
-
+@pytest.fixture
+def release(monkeypatch, tmp_path):
+    payload = b"small test checkpoint, not model weights"
+    marker = (voice.CHECKPOINT + "\n").encode("ascii")
+    files = {voice.CHECKPOINT: payload, voice.SELECTOR: marker}
+    monkeypatch.setitem(voice.MODEL_FILES, voice.CHECKPOINT, (len(payload), hashlib.sha256(payload).hexdigest()))
+    monkeypatch.setattr(voice, "DEFAULT_MODEL_DIR", tmp_path / "workspace")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
-    found = _find_deepfilternet_cache()
-    assert found == weight
-
-
-def test_download_with_retries_atomic_replace_on_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Download uses temp file + os.replace; no .tmp left on success."""
-    destination = tmp_path / "model.onnx"
-    _monkeypatch_urlopen(
-        monkeypatch,
-        {DEEPFILTERNET3_RELEASE_URL: _make_onnx_payload()},
-    )
-
-    status = _download_with_retries(DEEPFILTERNET3_RELEASE_URL, destination)
-    assert status == "downloaded"
-    assert destination.is_file()
-    assert _validate_onnx(destination)
-    assert not list(tmp_path.glob("*.tmp"))
-
-
-def test_download_with_retries_cleans_temp_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    """Failed download removes the temp file."""
-    destination = tmp_path / "model.onnx"
-
-    def boom(_request, timeout=120):
-        raise OSError("network error")
-
-    import utils.setup_voice_models as svm
-
-    monkeypatch.setattr(svm, "urlopen", boom)
-
-    with pytest.raises(RuntimeError):
-        _download_with_retries(DEEPFILTERNET3_RELEASE_URL, destination, max_retries=2)
-
-    assert not destination.exists()
-    assert not list(tmp_path.glob("*.tmp"))
-
-
-def test_ensure_voice_weights_denoiser(monkeypatch, tmp_path):
-    """denoiser_sota.ensure_voice_weights reports missing when no weights."""
-    from modules.voice.denoiser_sota import ensure_voice_weights
-
     monkeypatch.delenv("AUTODATA_VOICE_MODEL_DIR", raising=False)
     monkeypatch.delenv("AUTODATA_VOICE_MODELS_DIR", raising=False)
-    monkeypatch.delenv("AUTODATA_DFNET3_MODEL", raising=False)
+    calls = []
 
-    # Point storage at empty tmp dir
-    import core.model_registry as reg
-    orig_registry = dict(reg.ModelRegistry.REGISTRY)
-    reg.ModelRegistry.REGISTRY["deepfilternet3"] = reg.ModelMeta(
-        name="DeepFilterNet3",
-        modality="voice",
-        local_path=tmp_path / "voice" / "deepfilternet3.onnx",
-        user_cache_dir=tmp_path / "cache" / "deepfilternet",
-        pkg_name="df",
-        description="ERB Complex Speech Denoising",
+    def fetch(request, timeout):
+        name = request.full_url.rsplit("/", 1)[-1]
+        assert request.full_url == f"https://huggingface.co/{voice.REPOSITORY}/resolve/{voice.REVISION}/{name}"
+        calls.append(name)
+        return BytesIO(files[name])
+
+    monkeypatch.setattr(voice, "urlopen", fetch)
+    return files, calls
+
+
+def test_manifest_matches_publisher_release():
+    assert voice.REPOSITORY == "alibabasglab/MossFormer2_SE_48K"
+    assert voice.REVISION == "eff8c97925c8bec812af707814b3e5d777fd4503"
+    assert voice.MODEL_FILES["last_best_checkpoint.pt"] == (
+        221_552_019, "03692b9f773bbd6bb43b9c5a41f96b1e28affd66e13796b7bec66ad3d8b227c6",
     )
-    try:
-        result = ensure_voice_weights(auto_download=False)
-        assert result["weights_available"] is False
-        assert result["status"] == "weights_missing"
-        assert result["download_command"] == "python -m utils.setup_voice_models"
-    finally:
-        reg.ModelRegistry.REGISTRY.clear()
-        reg.ModelRegistry.REGISTRY.update(orig_registry)
+    marker = b"last_best_checkpoint.pt\n"
+    assert voice.MODEL_FILES["last_best_checkpoint"] == (len(marker), hashlib.sha256(marker).hexdigest())
 
 
-def test_ensure_voice_weights_bandwidth(monkeypatch, tmp_path):
-    """bandwidth_extension.ensure_voice_weights reports missing when no weights."""
-    from modules.voice.bandwidth_extension import ensure_voice_weights
+def test_project_setup_runtime_and_registry_share_one_verified_layout(release, monkeypatch, tmp_path):
+    files, calls = release
+    root = tmp_path / "voice"
+    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(root))
+    with pytest.raises(RuntimeError, match="python -m utils.setup_voice_models"):
+        voice.require_voice_checkpoint()
+    assert not root.exists() and calls == []
 
-    monkeypatch.delenv("AUTODATA_VOICE_MODEL_DIR", raising=False)
-    monkeypatch.delenv("AUTODATA_VOICE_MODELS_DIR", raising=False)
-    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(tmp_path / "empty_voice"))
+    weight = voice.provision_voice_models()
+    assert weight == root / "checkpoints" / "MossFormer2_SE_48K" / "last_best_checkpoint.pt"
+    assert weight.read_bytes() == files[voice.CHECKPOINT]
+    assert weight.with_name(voice.SELECTOR).read_bytes() == b"last_best_checkpoint.pt\n"
+    assert weight.parents[2] == root  # Worker cwd; ClearVoice resolves checkpoints/ relative to it.
+    assert voice.require_voice_checkpoint() == weight
+    assert ModelRegistry.resolve_weight_path(voice.MODEL_NAME) == weight
+    assert ModelRegistry.resolve_tier(voice.MODEL_NAME) is ExecutionTier.SOTA_NEURAL
+    assert voice.provision_voice_models() == weight
+    assert calls == [voice.CHECKPOINT, voice.SELECTOR]
 
-    result = ensure_voice_weights(auto_download=False)
-    assert result["weights_available"] is False
-    assert result["status"] == "weights_missing"
-    assert result["download_command"] == "python -m utils.setup_voice_models"
-
-
-def test_model_registry_voice_paths_resolved(monkeypatch, tmp_path):
-    """ModelRegistry resolves storage/models/voice and ~/.cache/deepfilternet."""
-    from core.model_registry import ExecutionTier, ModelRegistry
-
-    home = tmp_path / "home"
-    work = tmp_path / "workspace"
-    (work / "storage" / "models" / "voice").mkdir(parents=True)
-    home.mkdir(parents=True)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
-    monkeypatch.chdir(work)
-
-    # Empty storage + empty cache -> classical fallback
-    assert ModelRegistry.resolve_tier("deepfilternet3") is ExecutionTier.CLASSICAL_FALLBACK
-    assert ModelRegistry.resolve_tier("mp_senet") is ExecutionTier.CLASSICAL_FALLBACK
-
-    # Non-empty local storage weight -> SOTA_NEURAL
-    df_file = work / "storage" / "models" / "voice" / "deepfilternet3.onnx"
-    df_file.write_bytes(_make_onnx_payload())
-    assert ModelRegistry.resolve_tier("deepfilternet3") is ExecutionTier.SOTA_NEURAL
-
-    # Cache hit for mp_senet
-    cache_file = home / ".cache" / "torch" / "hub" / "checkpoints" / "mp_senet.safetensors"
-    cache_file.parent.mkdir(parents=True)
-    cache_file.write_bytes(_make_safetensors_payload())
-    assert ModelRegistry.resolve_weight_path("mp_senet") == cache_file
-    assert ModelRegistry.resolve_tier("mp_senet") is ExecutionTier.SOTA_NEURAL
+    # A marker alone, another non-empty .pt, or a fallback reachable elsewhere cannot pass.
+    weight.rename(weight.with_name("other.pt"))
+    assert ModelRegistry.resolve_tier(voice.MODEL_NAME) is ExecutionTier.UNAVAILABLE
+    assert ModelRegistry.resolve_weight_path(voice.MODEL_NAME) is None
+    assert calls == [voice.CHECKPOINT, voice.SELECTOR]
 
 
-def test_no_onnxruntime_conflict_in_requirements(monkeypatch, tmp_path):
-    """requirements-cpu.txt has onnxruntime but not onnxruntime-gpu, and vice versa."""
+def test_default_cache_is_exact_and_overrides_do_not_search_elsewhere(release, monkeypatch, tmp_path):
+    _, calls = release
+    user_root = Path.home() / voice.USER_CACHE_DIR
+    cached = voice.provision_voice_models(user_root)
+    assert voice.require_voice_checkpoint() == cached
+    assert ModelRegistry.resolve_weight_path(voice.MODEL_NAME.lower()) == cached
+
+    root = tmp_path / "explicit"
+    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(root))
+    with pytest.raises(RuntimeError, match="Missing"):
+        voice.require_voice_checkpoint()
+    assert not root.exists()
+    assert voice.require_voice_checkpoint(user_root) == cached
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("bad_file", ["last_best_checkpoint.pt", "last_best_checkpoint"])
+def test_same_size_corruption_is_rejected_by_runtime_and_registry(release, tmp_path, monkeypatch, bad_file):
+    _, calls = release
+    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(tmp_path))
+    weight = voice.provision_voice_models()
+    path = weight.with_name(bad_file)
+    data = path.read_bytes()
+    path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        voice.require_voice_checkpoint()
+    assert ModelRegistry.resolve_tier(voice.MODEL_NAME) is ExecutionTier.UNAVAILABLE
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("failure", ["truncated", "corrupt", "oversize", "offline"])
+def test_failed_download_never_overwrites_stored_files(release, tmp_path, monkeypatch, failure):
+    files, _ = release
+    weight = voice.provision_voice_models(tmp_path)
+    other = weight.parent / "user-owned.pt"
+    other.write_bytes(b"untouched")
+    if failure == "offline":
+        def fetch(*args, **kwargs):
+            raise OSError("network unavailable")
+        monkeypatch.setattr(voice, "urlopen", fetch)
+    else:
+        correct = files[voice.CHECKPOINT]
+        files[voice.CHECKPOINT] = {"truncated": b"", "corrupt": b"x" * len(correct), "oversize": correct + b"x"}[failure]
+    with pytest.raises(RuntimeError, match="Failed to provision"):
+        voice.provision_voice_models(tmp_path, force=True)
+    assert voice.require_voice_checkpoint(tmp_path) == weight
+    assert other.read_bytes() == b"untouched"
+    assert not list(weight.parent.glob("*.tmp"))
+
+
+def test_cli_and_common_check_use_same_directory_without_downloading(release, monkeypatch, tmp_path, capsys):
+    _, calls = release
+    root = tmp_path / "explicit"
+    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(root))
+    args = ["setup_voice_models", "--model", "MossFormer2_SE_48K", "--model-dir", str(root)]
+    monkeypatch.setattr(sys, "argv", [*args, "--check"])
+    assert voice.main() == 1
+    assert "Missing" in capsys.readouterr().err
+    monkeypatch.setattr(sys, "argv", ["setup_models", "--voice", "--check"])
+    assert setup_models.main() == 1 and calls == [] and not root.exists()
+    monkeypatch.setattr(sys, "argv", args)
+    assert voice.main() == 0
+    monkeypatch.setattr(sys, "argv", [*args, "--check"])
+    assert voice.main() == 0
+    monkeypatch.setattr(sys, "argv", ["setup_models", "--voice", "--check"])
+    assert setup_models.main() == 0
+    assert "[VERIFIED] MossFormer2_SE_48K" in capsys.readouterr().out
+    assert calls == [voice.CHECKPOINT, voice.SELECTOR]
+
+
+def test_profiles_declare_the_published_runtime_and_paired_torch_builds():
     root = Path(__file__).resolve().parents[1]
-    cpu_reqs = (root / "requirements-cpu.txt").read_text(encoding="utf-8")
-    gpu_reqs = (root / "requirements-gpu.txt").read_text(encoding="utf-8")
-    assert "onnxruntime==" in cpu_reqs
-    assert "onnxruntime-gpu" not in cpu_reqs
-    assert "onnxruntime-gpu" in gpu_reqs
-    assert "\nonnxruntime==" not in gpu_reqs
-    # Voice download deps declared in both profiles
-    for reqs in (cpu_reqs, gpu_reqs):
-        assert "deepfilternet==" in reqs
-        assert "huggingface_hub>=" in reqs
-        assert "requests>=" in reqs
+    for profile, build in (("cpu", "cpu"), ("gpu", "cu130")):
+        reqs = (root / f"requirements-{profile}.txt").read_text(encoding="utf-8")
+        for requirement in ("clearvoice==0.1.2", f"torch==2.10.0+{build}", f"torchaudio==2.10.0+{build}", f"torchvision==0.25.0+{build}"):
+            assert requirement in reqs

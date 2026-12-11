@@ -5,12 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from core.model_registry import ExecutionTier, ModelMeta, ModelRegistry
 from modules.image.neural_restoration import run_neural_restoration
 from modules.image.pipeline_image import GradeSettings, ImagePipelineBuffer
-from modules.voice.bandwidth_extension import apply_voicefixer_sota
-from modules.voice.denoiser_sota import apply_deepfilternet3_sota
+from modules.voice import VoiceEnhancementError, enhance_waveform
 
 
 def test_model_registry_resolves_classical_fallback_when_weights_missing(tmp_path: Path, monkeypatch):
@@ -38,7 +38,7 @@ def test_model_registry_resolves_sota_neural_when_weights_exist(tmp_path: Path, 
         "test_present_model",
         ModelMeta(
             name="test_present_model",
-            modality="voice",
+            modality="vision",
             local_path=weight_file,
             user_cache_dir=tmp_path / "empty_cache",
             pkg_name="onnxruntime",
@@ -55,10 +55,10 @@ def test_model_registry_resolves_sota_neural_when_weights_exist(tmp_path: Path, 
         "test_cached_model",
         ModelMeta(
             name="test_cached_model",
-            modality="voice",
+            modality="vision",
             local_path=tmp_path / "missing_local.onnx",
             user_cache_dir=cache_dir,
-            pkg_name="df",
+            pkg_name="onnxruntime",
             description="User cache weight test",
         ),
     )
@@ -95,7 +95,7 @@ def test_image_pipeline_buffer_non_mutating_state_sync():
     assert not np.array_equal(buf_v2_re.graded_bgr, graded)
 
 
-def test_vision_and_voice_graceful_fallback_when_weights_missing(tmp_path: Path, monkeypatch):
+def test_missing_weights_fall_back_for_vision_but_fail_for_speech(tmp_path: Path, monkeypatch):
     # Vision missing weights -> classical OpenCV fallback, zero crash
     monkeypatch.setenv("AUTODATA_IMAGE_MODEL_DIR", str(tmp_path / "empty_vision"))
     img = np.random.default_rng(42).integers(20, 220, size=(64, 64, 3), dtype=np.uint8)
@@ -104,21 +104,11 @@ def test_vision_and_voice_graceful_fallback_when_weights_missing(tmp_path: Path,
     assert vision_res["fallback_reason"] == "weights_missing"
     assert vision_res["image_bgr"].shape == img.shape
 
-    # Voice missing weights -> classical DSP fallback, zero crash
-    monkeypatch.setenv("AUTODATA_VOICE_MODELS_DIR", str(tmp_path / "empty_voice"))
-    sr = 16000
-    t = np.linspace(0.0, 0.25, int(sr * 0.25), endpoint=False, dtype=np.float32)
-    audio = 0.2 * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
-    denoise_res = apply_deepfilternet3_sota(audio, sr=sr, device_ctx={"voice_model_dir": str(tmp_path / "empty_voice")})
-    assert denoise_res["status"] == "fallback"
-    assert denoise_res["fallback_reason"] == "weights_missing"
-    assert denoise_res["engine_used"] == "Tier1_STFT_Spectral_Gating"
-    assert denoise_res["audio"].size > 0
-
-    bwe_res = apply_voicefixer_sota(audio, sr_in=sr, target_sr=48000, device_ctx={"voice_model_dir": str(tmp_path / "empty_voice")})
-    assert bwe_res["status"] == "fallback"
-    assert bwe_res["fallback_reason"] == "weights_missing"
-    assert bwe_res["audio"].size > 0
+    # Speech must stop before worker construction or export, not pass the input through.
+    monkeypatch.setenv("AUTODATA_VOICE_MODEL_DIR", str(tmp_path / "empty_voice"))
+    with pytest.raises(VoiceEnhancementError, match="python -m utils.setup_voice_models"):
+        enhance_waveform(np.zeros(4800, dtype=np.float32))
+    assert not (tmp_path / "empty_voice").exists()
 
 
 def test_video_tier2_neural_and_fallback(tmp_path: Path, monkeypatch):

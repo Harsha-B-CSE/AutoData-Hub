@@ -199,108 +199,67 @@ def test_zip_image_dataset_preview_counts_supported_images():
     )
 
 
-def test_voice_workspace_enhances_and_prepares_24bit_wav():
-    sample_rate = 16_000
-    samples = np.arange(1_600, dtype=np.float32)
-    audio = 0.2 * np.sin(2.0 * np.pi * 440.0 * samples / sample_rate)
+def test_voice_workspace_enhances_and_prepares_24bit_wav(monkeypatch):
+    from unittest.mock import Mock
+
+    from streamlit.runtime.media_file_manager import MediaFileManager
+    from streamlit.runtime.memory_media_file_storage import MemoryMediaFileStorage
+
+    from modules.voice.audio_loader import encode_wav_bytes, load_audio_with_metadata
+    from modules.voice.booster import calculate_true_peak_dbfs
+
+    model = Mock(side_effect=lambda audio: (-audio, {
+        "model": "MossFormer2_SE_48K", "device": "cpu", "backend": "clearvoice",
+    }))
+    monkeypatch.setattr("modules.voice.enhancer_sota.enhance_waveform", model)
+    storage = MemoryMediaFileStorage("/mock/media")
+    manager = MediaFileManager(storage)
+    monkeypatch.setattr("streamlit.testing.v1.app_test.MediaFileManager", lambda _: manager)
+
+    sample_rate = 44_100
+    times = np.arange(4_410) / sample_rate
+    stereo = 0.3 * np.column_stack((np.sin(2 * np.pi * 440 * times), np.sin(2 * np.pi * 12_000 * times)))
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wav_file:
-        wav_file.setnchannels(1)
+        wav_file.setnchannels(2)
         wav_file.setsampwidth(2)
         wav_file.setframerate(sample_rate)
-        wav_file.writeframes(np.round(audio * 32767.0).astype("<i2").tobytes())
+        wav_file.writeframes(np.round(stereo * 32767.0).astype("<i2").tobytes())
 
     app_path = Path(__file__).resolve().parents[1] / "app.py"
-    app = AppTest.from_file(app_path).run(timeout=60)
-    next(
-        radio for radio in app.radio if radio.label == "Data Modality"
-    ).set_value("voice").run(timeout=60)
-    uploader = next(
-        item
-        for item in app.get("file_uploader")
-        if item.key == "file_uploader_voice"
-    )
-    uploader.upload("speech.wav", buffer.getvalue(), "audio/wav").run(timeout=60)
+    app = AppTest.from_file(app_path, default_timeout=60).run()
+    app.radio(key="modality_selector").set_value("voice").run()
+    app.file_uploader(key="file_uploader_voice").upload("speech.wav", buffer.getvalue(), "audio/wav").run()
+    assert not app.exception and not app.error and not app.success and not app.download_button
+    model.assert_not_called()
 
-    assert not app.exception
-    assert app.session_state["active_modality"] == "voice"
-    assert app.session_state["voice_dataset"]["filename"] == "speech.wav"
-    assert {
-        "🔍 Telemetry",
-        "🧠 Neural Enhancer & Booster",
-        "🎛️ Smart Tuner",
-        "📄 Export Studio",
-    } <= {tab.label for tab in app.tabs}
-    assert {
-        "SNR (dB)",
-        "SI-SDR (dB)",
-        "Estimated PESQ",
-        "STOI Index",
-        "Crest Factor (dB)",
-    } <= {metric.label for metric in app.metric}
-    assert {
-        "Quality Booster Gain (dB)",
-        "Low Bass (20-250 Hz)",
-        "Mid Range (250-2.5 kHz)",
-        "High Air (2.5-16 kHz)",
-    } <= {slider.label for slider in app.slider}
-    assert any(
-        "AI Acoustic Suggestions" in str(markdown.value)
-        for markdown in app.markdown
-    )
-    studio_selector = next(
-        selector
-        for selector in app.selectbox
-        if selector.label == "Studio Mastering Preset"
-    )
-    assert studio_selector.options == [
-        "🎙️ Broadcast Vocal Polish",
-        "📻 Warm Podcast Warmth",
-        "✨ Air & Crystal Clarity",
-        "🎛️ Custom Studio Manual Mode",
-    ]
-    studio_selector.set_value("🎛️ Custom Studio Manual Mode").run(timeout=60)
-    assert {
-        "Low-Mid Bell Gain (dB)",
-        "Presence Bell Gain (dB)",
-        "Low-Mid Bell Q",
-        "De-Esser Knee (dB)",
-        "De-Esser Attack (ms)",
-        "Compressor Knee (dB)",
-        "Compressor Makeup (dB)",
-        "True-Peak Ceiling (dBTP)",
-    } <= {slider.label for slider in app.slider}
-    assert {
-        "Enable Dynamic De-Esser",
-        "Enable VCA Compressor",
-        "Enable Low-Cut Filter",
-    } <= {toggle.label for toggle in app.toggle}
-    assert any(
-        item.label == "Download Decoded Audio"
-        for item in app.get("download_button")
-    )
+    app.button(key="voice_run_enhancement").click().run()
+    assert not app.exception and not app.error
+    assert any("MossFormer2_SE_48K" in status.value for status in app.success)
+    model.assert_called_once()
+    model_input, = model.call_args.args
+    assert model_input.shape == (4_800,)
+    assert abs(np.fft.rfft(model_input)[1_200]) / model_input.size > 0.05  # 12 kHz survives ingress.
+    result = app.session_state["voice_transform_result"]
+    assert result.sample_rate == 48_000 and result.transformed_audio.shape == model_input.shape
+    assert app.selectbox(key="voice_export_sample_rate").value == result.sample_rate
+    assert list(app.dataframe[0].value["Signal"]) == ["Input", "Enhanced"]
 
-    next(
-        button for button in app.button if button.label == "Run Voice Enhancement"
-    ).click().run(timeout=60)
-    assert not app.exception
-    assert app.session_state["voice_enhanced_audio"].shape == (audio.size * 3,)
-    from core.model_registry import ExecutionTier, ModelRegistry
+    def download():
+        button = app.download_button(key="voice_download_audio")
+        file = storage.get_file(button.proto.url.rsplit("/", 1)[-1])
+        assert (file.filename, file.mimetype) == ("speech_enhanced.wav", "audio/wav")
+        return file.content
 
-    expected_status = (
-        "success"
-        if ModelRegistry.resolve_tier("mp_senet") == ExecutionTier.SOTA_NEURAL
-        else "partial"
-    )
-    assert app.session_state["voice_transform_result"].status.value == expected_status
-    assert app.session_state["voice_module_result"].metrics["decoder"] == "wave"
-    assert app.session_state["voice_module_result"].metrics["mode"] == "file_offline"
-    assert app.session_state["voice_module_result"].metrics["booster_true_peak_dbfs"] <= -0.49
+    app.selectbox(key="voice_export_format").set_value("WAV (24-bit PCM)").run()
+    assert download() == encode_wav_bytes(result.transformed_audio, 48_000, bit_depth=24)
+    app.selectbox(key="voice_export_sample_rate").set_value(16_000).run()
+    exported = load_audio_with_metadata(download(), target_sr=16_000)
+    assert exported.source_sample_rate == 16_000 and exported.waveform.shape == (1_600,)
+    assert calculate_true_peak_dbfs(exported.waveform, 16_000) <= -1.0
+    model.assert_called_once()
 
-    next(
-        selector
-        for selector in app.selectbox
-        if selector.label == "Multi-Format Export"
-    ).set_value(".WAV (24-bit PCM)").run(timeout=60)
-    downloads = app.get("download_button")
-    assert any(item.label == "Download Enhanced Audio" for item in downloads)
+    app.file_uploader(key="file_uploader_voice").upload("speech.wav", b"bad RIFF", "audio/wav").run()
+    assert not app.exception and any("Audio validation failed" in err.value for err in app.error)
+    assert not app.success and not app.download_button and not app.get("audio")
+    assert "voice_transform_result" not in app.session_state

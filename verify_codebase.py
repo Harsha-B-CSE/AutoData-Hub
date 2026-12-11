@@ -44,6 +44,8 @@ def _check_directory_integrity() -> None:
         "ui/utils_ux.py",
         "modules/image/gpu_manager.py",
         "modules/image/color_engine.py",
+        "modules/voice/enhancer_sota.py",
+        "utils/setup_voice_models.py",
         "modules/video/keyframe_extractor.py",
         "modules/video/scene_detector.py",
         "modules/video/temporal_blur.py",
@@ -154,9 +156,8 @@ def _check_hardware_and_ux_headers() -> None:
         "ui/tabs_image/tab_export.py",
         "ui/tabs_voice/tab_telemetry.py",
         "ui/tabs_voice/tab_neural_enhancer.py",
-        "ui/tabs_voice/tab_custom_tuner.py",
+        "ui/tabs_voice/main_layout.py",
         "ui/tabs_voice/tab_voice_export.py",
-        "ui/tabs_voice/tab_live_webrtc.py",
         "ui/tabs_video/tab_video_overview.py",
         "ui/tabs_video/tab_video_quality.py",
         "ui/tabs_video/tab_video_color.py",
@@ -196,10 +197,12 @@ def _check_storage_path_traversal_guards() -> None:
 def _check_model_registry_and_fallbacks() -> None:
     import os
     import tempfile
+    from unittest.mock import patch
 
     from core.model_registry import ExecutionTier, ModelMeta, ModelRegistry
     from modules.image.neural_restoration import run_neural_restoration
-    from modules.voice.denoiser_sota import apply_deepfilternet3_sota
+    from modules.voice.enhancer_sota import MODEL_NAME, SAMPLE_RATE, VoiceEnhancementError, enhance_waveform
+    from utils.setup_voice_models import MODEL_NAME as PROVISIONED_MODEL
 
     iso = ModelRegistry.check_onnxruntime_isolation()
     assert iso["isolated"] is True and iso["conflict"] is False, (
@@ -219,6 +222,9 @@ def _check_model_registry_and_fallbacks() -> None:
 
     assert ModelRegistry.resolve_tier("unknown") is ExecutionTier.CLASSICAL_FALLBACK
     assert (ROOT / "utils/setup_models.py").is_file()
+    assert MODEL_NAME == PROVISIONED_MODEL == "MossFormer2_SE_48K" and SAMPLE_RATE == 48_000
+    assert set(ModelRegistry.list_by_modality("voice")) == {MODEL_NAME.lower()}
+    assert ModelRegistry.get_meta(MODEL_NAME).pkg_name == "clearvoice"
 
     # Verify dual-path lookup + non-zero file size guard cleanly
     with tempfile.TemporaryDirectory() as tmp_reg:
@@ -246,7 +252,7 @@ def _check_model_registry_and_fallbacks() -> None:
         finally:
             ModelRegistry.REGISTRY.pop("_verify_dual_probe", None)
 
-    # Fallback cascades must operate without crashing when model directories are empty
+    # Vision may fall back; the speech engine must never claim a successful enhancement.
     with tempfile.TemporaryDirectory() as tmp:
         prev_img_dir = os.environ.get("AUTODATA_IMAGE_MODEL_DIR")
         os.environ["AUTODATA_IMAGE_MODEL_DIR"] = tmp
@@ -261,10 +267,14 @@ def _check_model_registry_and_fallbacks() -> None:
             else:
                 os.environ["AUTODATA_IMAGE_MODEL_DIR"] = prev_img_dir
 
-        audio = np.zeros(1600, dtype=np.float32)
-        voice_res = apply_deepfilternet3_sota(audio, sr=16000, device_ctx={"voice_model_dir": tmp})
-        assert voice_res["status"] == "fallback"
-        assert voice_res["engine_used"] == "Tier1_STFT_Spectral_Gating"
+        with patch.dict(os.environ, AUTODATA_VOICE_MODEL_DIR=tmp):
+            assert ModelRegistry.resolve_tier(MODEL_NAME) is ExecutionTier.UNAVAILABLE
+            try:
+                enhance_waveform(np.zeros(4800, dtype=np.float32))
+            except VoiceEnhancementError as exc:
+                assert MODEL_NAME in str(exc) and "utils.setup_voice_models" in str(exc)
+            else:
+                raise AssertionError("Missing ClearVoice weights must prevent enhancement")
 
 
 def main() -> None:

@@ -29,6 +29,7 @@ class LoadedAudio:
     source_channels: int
     decoder: str
     filename: str
+    source_channel_axis: int | None = None
 
 
 def _sanitize_waveform(audio_signal: np.ndarray) -> np.ndarray:
@@ -70,38 +71,25 @@ def resample_audio(
     source_sr: int,
     target_sr: int,
 ) -> np.ndarray:
-    """Resample mono audio with TorchAudio's polyphase path or SciPy fallback."""
+    """Resample a mono mix with a band-limited polyphase filter."""
+    return resample_frames(downmix_to_mono(audio_signal), source_sr, target_sr)
 
-    source_sr = int(source_sr)
-    target_sr = int(target_sr)
+
+def resample_frames(audio: np.ndarray, source_sr: int, target_sr: int) -> np.ndarray:
+    """Resample float PCM on the frame axis, preserving any separate channels."""
+    source_sr, target_sr = int(source_sr), int(target_sr)
     if source_sr <= 0 or target_sr <= 0:
         raise ValueError("Sample rates must be positive integers.")
-    audio = downmix_to_mono(audio_signal)
+    audio = np.asarray(audio, dtype=np.float32)
     if source_sr == target_sr or audio.size == 0:
-        return audio.copy()
-
-    expected_samples = max(1, int(round(audio.size * target_sr / source_sr)))
-    try:
-        import torch  # type: ignore
-        import torchaudio  # type: ignore
-
-        tensor = torch.from_numpy(audio).unsqueeze(0)
-        transform = torchaudio.transforms.Resample(
-            orig_freq=source_sr,
-            new_freq=target_sr,
-            dtype=tensor.dtype,
-        )
-        result = transform(tensor).squeeze(0).detach().cpu().numpy()
-    except Exception:
-        ratio = Fraction(target_sr, source_sr)
-        result = resample_poly(audio, ratio.numerator, ratio.denominator)
-
-    result = np.asarray(result, dtype=np.float32).reshape(-1)
-    if result.size > expected_samples:
-        result = result[:expected_samples]
-    elif result.size < expected_samples:
-        result = np.pad(result, (0, expected_samples - result.size))
-    return np.ascontiguousarray(result)
+        return np.ascontiguousarray(audio)
+    ratio = Fraction(target_sr, source_sr)
+    expected = max(1, round(len(audio) * ratio))
+    channels = 1 if audio.ndim == 1 else audio.shape[1]
+    if expected * channels > MAX_AUDIO_DURATION_SECONDS * 48_000:
+        raise ValueError("Resampled audio exceeds the in-memory sample limit.")
+    result = resample_poly(audio, ratio.numerator, ratio.denominator, axis=0)
+    return np.ascontiguousarray(result[:expected], dtype=np.float32)
 
 
 def _uploaded_name(source: Any) -> str:
@@ -242,19 +230,31 @@ def _decode_pyav(payload: bytes) -> tuple[np.ndarray, int, int]:
 
 def load_audio_with_metadata(
     source: Any,
-    target_sr: int = 16_000,
+    target_sr: int | None = 48_000,
     *,
     sample_rate: int | None = None,
+    preserve_channels: bool = False,
+    channel_axis: int | None = None,
 ) -> LoadedAudio:
-    """Decode a supported static source, downmix it, and resample it."""
+    """Decode to mono or frames-by-channels. A null target keeps the native rate."""
 
     filename = _uploaded_name(source)
     if isinstance(source, np.ndarray):
         if sample_rate is None:
             raise ValueError("sample_rate is required for NumPy audio input.")
-        source_audio = np.asarray(source)
-        source_channels = 1 if source_audio.ndim == 1 else min(source_audio.shape)
-        mono = downmix_to_mono(source_audio)
+        if source.ndim not in (1, 2) or not source.size:
+            raise ValueError("Audio must be a non-empty mono or two-dimensional waveform.")
+        if source.size > MAX_DECODED_FLOAT_VALUES:
+            raise ValueError("Decoded audio exceeds the in-memory sample limit.")
+        if source.ndim == 2:
+            if channel_axis is None:
+                channel_axis = 0 if source.shape[0] <= MAX_AUDIO_CHANNELS and source.shape[0] < source.shape[1] else 1
+            if channel_axis not in (0, 1):
+                raise ValueError("channel_axis must be 0 or 1.")
+            channel_audio = source.T if channel_axis == 0 else source
+            source_channels = channel_audio.shape[1]
+        else:
+            channel_axis, source_channels, channel_audio = None, 1, source
         decoded_sr = int(sample_rate)
         decoder = "numpy"
     else:
@@ -289,23 +289,30 @@ def load_audio_with_metadata(
                 "Install the audio dependencies declared in requirements.txt."
             )
         channel_audio, decoded_sr, source_channels = decoded
-        mono = downmix_to_mono(channel_audio, channel_axis=1)
+        channel_axis = 1 if source_channels > 1 else None
+        if source_channels == 1:
+            channel_audio = channel_audio.reshape(-1)
 
     if decoded_sr <= 0 or decoded_sr > MAX_AUDIO_SAMPLE_RATE:
         raise ValueError("Decoded audio has an invalid or unsafe sample rate.")
     if source_channels <= 0 or source_channels > MAX_AUDIO_CHANNELS:
         raise ValueError("Decoded audio has an invalid or unsafe channel count.")
-    duration = mono.size / decoded_sr
+    if not channel_audio.size:
+        raise ValueError("Decoded audio is empty.")
+    duration = len(channel_audio) / decoded_sr
     if duration > MAX_AUDIO_DURATION_SECONDS:
         raise ValueError("Decoded audio exceeds the 30-minute duration limit.")
-    waveform = resample_audio(mono, decoded_sr, int(target_sr))
+    rate = decoded_sr if target_sr is None else int(target_sr)
+    samples = _sanitize_waveform(channel_audio) if preserve_channels else downmix_to_mono(channel_audio, channel_axis=1)
+    waveform = resample_frames(samples, decoded_sr, rate)
     return LoadedAudio(
-        waveform=np.clip(waveform, -1.0, 1.0).astype(np.float32, copy=False),
-        sample_rate=int(target_sr),
+        waveform=waveform,
+        sample_rate=rate,
         source_sample_rate=decoded_sr,
         source_channels=source_channels,
         decoder=decoder,
         filename=filename,
+        source_channel_axis=channel_axis,
     )
 
 

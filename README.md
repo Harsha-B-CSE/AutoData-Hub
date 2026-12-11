@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/Python-3.11--3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.66.1-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![PyTorch CUDA](https://img.shields.io/badge/PyTorch-CUDA%2012.x%2F13.x-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![PyTorch CUDA](https://img.shields.io/badge/PyTorch-CUDA%2013-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 **AutoData-Hub** is a local-first, privacy-preserving multi-modal MLOps preprocessing and enhancement platform spanning **Tabular Datasets**, **Image Datasets**, **Voice / Audio**, and **Video Media**. Streamlit provides the interactive workbench for all four modalities. The React dashboard and automated clients use FastAPI for tabular and image jobs.
@@ -18,7 +18,7 @@
 +-----------------------------------------------------------------------------------+
 |                        MULTIMODAL INGESTION & ROUTER (app.py)                     |
 |   Tabular (.csv/.parquet/.xlsx/.json/SQL)  |  Image (.png/.jpg/.webp/.zip)        |
-|   Voice (.wav/.mp3/.flac/.ogg/.m4a/WebRTC) |  Video (.mp4/.avi/.mov/.mkv/.webm)   |
+|   Voice (.wav/.mp3/.flac/.ogg/.m4a/mic)    |  Video (.mp4/.avi/.mov/.mkv/.webm)   |
 +-----------------------------------------+-----------------------------------------+
                                           |
                                           v
@@ -35,11 +35,11 @@
 | TABULAR CORE |      |   VISION CORE    |      |    VOICE CORE    |      |    VIDEO CORE    |
 | modules/     |      | modules/image/   |      | modules/voice/   |      | modules/video/   |
 | tabular/     |      | - Laplacian/Tenen|      | - SNR & SI-SDR   |      | - Bounded Keyfrm |
-| - Health Q   |      | - LAB CLAHE      |      | - DeepFilterNet3 |      | - HSV Scene Cuts |
-| - PII Luhn   |      | - NAFNet/Restorm |      | - VoiceFixer 48k |      | - Farneback Flow |
-| - KNN/MICE   |      | - Real-ESRGAN    |      | - 5-Band SOS EQ  |      | - EMA Color Smooth|
-| - IF/LOF/SVM |      | - DarkIR/SwinIR  |      | - DeEsser & VCA  |      |   (alpha = 0.15) |
-| - AST Export |      | - ASC CDL Color  |      | - WebRTC <20ms   |      | - pipeline_video |
+| - Health Q   |      | - LAB CLAHE      |      | - MossFormer2 SE |      | - HSV Scene Cuts |
+| - PII Luhn   |      | - NAFNet/Restorm |      | - 48 kHz speech  |      | - Farneback Flow |
+| - KNN/MICE   |      | - Real-ESRGAN    |      | - 80 Hz highpass |      | - EMA Color Smooth|
+| - IF/LOF/SVM |      | - DarkIR/SwinIR  |      | - LUFS / -1 dBTP |      |   (alpha = 0.15) |
+| - AST Export |      | - ASC CDL Color  |      | - Buffered mic   |      | - pipeline_video |
 +------+-------+      +--------+---------+      +--------+---------+      +--------+---------+
        |                       |                         |                         |
        +-----------------------+-------------------------+-------------------------+
@@ -49,7 +49,7 @@
 |                 UNIFIED STATE OUTPUT & REPRODUCIBLE DELIVERABLES                  |
 |   - Standardized @dataclass Contracts (TransformResult / ModuleResult)            |
 |   - Versioned Lineage (v0_raw -> v1_privacy -> v2_imputed -> v3_anomaly)          |
-|   - 18 Guided UI Tabs (ui/utils_ux.py -> render_tab_guidance_header)              |
+|   - Guided modality workspaces (ui/utils_ux.py -> render_tab_guidance_header)     |
 |   - Exports: Parquet/CSV/XLSX, 24-bit WAV/MP3/FLAC/OGG, PNG/ZIP, PDF & pipeline.py|
 +-----------------------------------------------------------------------------------+
 ```
@@ -62,7 +62,7 @@ Streamlit calls Python processing functions directly: analysts can use the workb
 | :--- | :--- | :--- |
 | **Primary role** | Interactive analyst workbench for exploring data, inspecting telemetry, and approving transformations. | ASGI service for clients that upload datasets, submit jobs, and retrieve results. |
 | **Execution model** | Most widget interactions rerun the script from top to bottom. `st.session_state` retains dataset versions between reruns; the process reuses cached hardware resources. | Uvicorn runs the ASGI event loop; uploads `await` file reads. `POST /api/v1/process` records a job and uses `BackgroundTasks` to run the worker after sending the response. This is not a durable task queue. |
-| **Interface** | [Workbench](http://127.0.0.1:8501); live microphone audio uses WebRTC. | [Swagger UI](http://127.0.0.1:8000/docs) and REST endpoints. React polls `GET /api/v1/jobs/{job_id}` for progress; there is no FastAPI WebSocket endpoint. |
+| **Interface** | [Workbench](http://127.0.0.1:8501); submit a file or a completed browser microphone recording. | [Swagger UI](http://127.0.0.1:8000/docs) and REST endpoints. React polls `GET /api/v1/jobs/{job_id}` for progress; there is no FastAPI WebSocket endpoint. |
 
 #### 🧱 Decoupled Core Architecture Pattern
 
@@ -91,7 +91,7 @@ AutoData-Hub
 | **Tabular Hygiene Core** | `modules/tabular/`, `modules/health_audit/`, `modules/privacy/`, `modules/imputation/`, `modules/anomaly/` | Implemented & Verified | Immutable version lineage (`v0_raw` → `v3_anomaly`), CleanML $Q$-Score, PII-first Luhn detection, MICE/KNN/CV-RMSE, rank-calibrated `V ≥ 2/3` IF/LOF/OC-SVM (`N < 100` univariate IQR fallback) |
 | **AST Script Synthesizer** | `modules/tabular/synthesizer.py`, `modules/script_gen/exporter.py` | Implemented & Verified | Multi-format AST-sandboxed `pipeline.py` replay (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.parquet`, `.feather`, `.json`, `.jsonl`), explicit action handling, ReportLab `audit_report.pdf` |
 | **Vision Core** | `modules/image/`, `ui/tabs_image/` | Implemented & Verified | Classical OpenCV + ONNX Runtime (`NAFNet`, `Restormer`, `Real-ESRGAN`, `SwinIR`, `RealPLKSR`, `DarkIR`) + ASC CDL Color Engine (`ImagePipelineBuffer`, locked pure-Python LRU cache) |
-| **Voice & WebRTC Core** | `modules/voice/`, `ui/tabs_voice/` | Implemented & Verified | Offline 48 kHz mastering, dual-path `ModelRegistry` (`storage/models/` + `~/.cache/`), zero-mean SI-SDR (`_EPSILON=1e-10`), `weights_missing` STFT fallback, WebRTC PCM processing |
+| **Voice Core** | `modules/voice/`, `ui/tabs_voice/` | Requires provisioned weights | Files and buffered microphone recordings share one 48 kHz ClearVoice worker, transparent mastering and before/after telemetry. Missing weights or inference failures produce no enhanced deliverable. |
 | **Video Temporal Core** | `modules/video/`, `ui/tabs_video/` | Implemented & Verified | Memory-bounded `cv2.VideoCapture` decoding (`224 MiB` ceiling), `sampled_frames / total_frames` partial coverage telemetry, 3D HSV scene cuts, Farneback flow blur, single-pass EMA ($\alpha=0.15$) |
 | **FastAPI Auth & React UI** | `backend/`, `frontend/` | Implemented & Verified | Bearer/`X-API-Key` auth, `tenant_id` isolation, startup job recovery, and Vitest + React Testing Library frontend suite + Vite production build |
 
@@ -99,13 +99,13 @@ AutoData-Hub
 
 ## 2. Hardware Acceleration & GPU/CPU Conflict Resolution Policy
 
-AutoData-Hub coordinates PyTorch and ONNX Runtime within the same Python process using a strict singleton policy in [`modules/image/gpu_manager.py`](modules/image/gpu_manager.py) and [`modules/voice/device_manager.py`](modules/voice/device_manager.py):
+The image/video engines coordinate PyTorch and ONNX Runtime within one process using [`modules/image/gpu_manager.py`](modules/image/gpu_manager.py). Speech enhancement runs in a separate [ClearVoice worker](modules/voice/enhancer_sota.py), so its checkpoint working directory and allocator settings do not change the image/video runtime.
 
 | Conflict / Risk | Root Cause | Mitigation Policy |
 | --- | --- | --- |
 | **Streamlit Rerun Thrashing** | Repeated framework imports, provider discovery, and model initialization delay interactive reruns. | Cache discovery per Python process and reuse ONNX sessions by model and provider. Classical OpenCV work does not require initializing CUDA. Separate server workers do not share a GPU context. |
 | **Windows WDDM TDR Driver Resets** | Repeated main-thread CUDA context allocations and DLL loading can trigger Windows Display Driver Model Timeout Detection & Recovery (TDR) resets. | `torch` is imported prior to `onnxruntime` and its cached singleton initializes CUDA once. When `torch` already reports CUDA, `ort.preload_dlls()` is skipped because torch has mapped its own CUDA/cuDNN DLLs; a second preload can load mismatched versions. Set `AUTODATA_ORT_PRELOAD_DLLS=1` to force it when running a CUDA ORT build beside a CPU-only torch. `InferenceSession` objects are reused (`max_entries=2`). |
-| **CPU Thread Starvation** | PyTorch/ONNX unbounded OpenMP thread pools contend with Uvicorn ASGI workers and WebRTC audio threads. | Enforces $\text{NumThreads} = \max(1, \min(\text{CPU\_Count} - 1, 4))$ across both `torch.set_num_threads` and `ort.SessionOptions`. |
+| **CPU Thread Starvation** | Unbounded vision thread pools contend with other work on the host. | Enforces $\text{NumThreads} = \max(1, \min(\text{CPU\_Count} - 1, 4))$ across both `torch.set_num_threads` and `ort.SessionOptions`. |
 | **ONNX Provider Fallback Chain** | GPU environments may lack compatible CUDA/cuDNN DLLs or run on CPU-only hosts. | GPU is always first: providers are normalized to `["CUDAExecutionProvider", "CPUExecutionProvider"]` regardless of caller order and cached that way. CPU is the last-resort fallback (or OpenCV/SciPy), and CUDA-enabled `torch` gets `cudnn.benchmark = True`. |
 
 ```python
@@ -146,9 +146,10 @@ def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwa
 
 ### C. Voice & Speech Core (`modules/voice/`, `ui/tabs_voice/`)
 - **Acoustic Telemetry (`audio_metrics.py`)**: Evaluates SNR, zero-mean SI-SDR, estimated PESQ/pystoi STOI, crest factor, RMS/true-peak dBFS, EBU R128 LUFS, and FFT spectrograms.
-- **Dual-Tier Denoising & 48 kHz BWE (`denoiser_sota.py`, `bandwidth_extension.py`)**: Runs `DeepFilterNet3` ONNX/TorchScript (with STFT spectral-gate fallback) and `VoiceFixer` / `MP-SENet` 48 kHz bandwidth extension.
-- **Studio Mastering DSP (`studio_tuner.py`, `tuner.py`, `booster.py`)**: Linked-channel 4th-order Butterworth highpass, 5-band SOS biquad parametric EQ, dynamic sidechain De-Esser ($5\text{–}9\text{ kHz}$), soft-knee VCA compressor, tube/tape harmonic excitation, and 4x oversampled lookahead True-Peak Limiter ($-0.5\text{ dBFS}$ lossless / $-3.0\text{ dBFS}$ lossy).
-- **Live WebRTC Microphone Stream (`ui/tabs_voice/main_layout.py`, `tab_live_webrtc.py`)**: Sidebar selector toggles between `📁 Audio File Upload` (4 mastering tabs) and `🎤 Live Microphone Stream (WebRTC)`, processing 10–20 ms `av.AudioFrame` PCM buffers via `streamlit-webrtc` with `<20 ms` DSP budget telemetry.
+- **File or microphone**: Upload a recording or record, stop and submit one with the browser microphone control. Both inputs are buffered and processed offline when you run enhancement; there is no live monitor or 20 ms real-time processing path.
+- **Speech enhancement**: [`enhance_voice`](modules/voice/pipeline_voice.py) decodes once and runs the single [`MossFormer2_SE_48K`](modules/voice/enhancer_sota.py) model at 48 kHz, with overlapping chunks for longer recordings. Default output is mono at 48 kHz; Python callers can use `preserve_format=True` to retain the source rate and channels. No alternative neural or classical engine runs if the requested model fails.
+- **Mastering**: After reconstruction, an 80 Hz high-pass removes rumble. Linked gain targets -16 LUFS where possible without exceeding the -1 dBTP true-peak ceiling. Inspect the raw/enhanced comparison, playback and export only after a successful run. The peak ceiling refers to the mastered PCM, not a guarantee about subsequent lossy encoding.
+- **Hardware**: CUDA is used when available; otherwise the same model runs on CPU. Smaller windows on 4 GiB GPUs are a memory target, not a verified whole-process VRAM or latency guarantee. The worker reports the device and PyTorch allocator peaks for a completed run.
 
 ### D. Video Temporal Core (`modules/video/`, `ui/tabs_video/`)
 - **Streamed Keyframe Extraction (`keyframe_extractor.py`)**: Sequential `cv2.VideoCapture` decoding with a per-job working-memory budget (`MAX_MEMORY_BUDGET_BYTES`). Native codec allocations, the Python runtime, and concurrent sessions are not an OS-enforced process memory limit.
@@ -160,7 +161,7 @@ def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwa
 - **Playback and downloads**: In **Video Media**, select **Run Video Analysis & Color Pipeline**. In the Video **Export Studio**, **Download Enhanced Media Artifacts** appears directly below the processed player. Download the full `video_processed_1080p.mp4` and, when available, `video_frames_archive.zip` containing the sampled PNGs and their manifest. A successful run replaces the pair in `storage/out/` (or `STORAGE_BASE_DIR/out/`). **Tabular Datasets > 5. Export** is separate: it provides table downloads, audit reports, replay scripts, and run history only.
 
 ### E. Standardized In-Tab UX Guidance (`ui/utils_ux.py`)
-Every single tab across Tabular (5 tabs), Vision (4 tabs), Voice (5 tabs), and Video (4 tabs) mounts `render_tab_guidance_header(title, objective, methodology, deliverable)` via `st.expander` so analysts see the objective, algorithm, and expected deliverable directly inside each workspace tab.
+The Tabular, Vision, Voice and Video workspaces mount `render_tab_guidance_header(title, objective, methodology, deliverable)` to explain the objective, algorithm, and deliverable. Voice includes Speech Enhancement, Telemetry and Export Studio plus guidance for microphone recording.
 
 ---
 
@@ -189,7 +190,8 @@ Every single tab across Tabular (5 tabs), Vision (4 tabs), Voice (5 tabs), and V
 > **Environment Rule:** Never install `onnxruntime` (CPU) and `onnxruntime-gpu` (CUDA) in the same virtual environment.
 
 ### Prerequisites
-- 64-bit **Python 3.11–3.13** (Python 3.12 recommended).
+- Use **64-bit Python 3.12** for an all-in-one install. The [published `clearvoice==0.1.2` package](https://pypi.org/project/clearvoice/0.1.2/) requires `numpy<2`, `soundfile==0.12.1`, `opencv-python==4.10.0.84` and `librosa==0.10.2.post1`. Its NumPy 1.x dependency has wheels through Python 3.12. On Python 3.11/3.12 the CPU/GPU profiles include ClearVoice and a matched Torch/TorchAudio/TorchVision stack; do not add a second OpenCV distribution.
+- A **Python 3.13 host** can still run the workbench and image/video engines. To enable voice there, create a **separate Python 3.11/3.12 environment** with one of the profiles below and set `AUTODATA_VOICE_PYTHON` to its absolute Python executable before starting Streamlit. By default the worker uses the host interpreter. Installing the base `requirements.txt` alone does not install ClearVoice.
 - **Node.js 20.19+** (optional, for the React dashboard in `frontend/`).
 
 ### Option A: CPU Mode (`requirements-cpu.txt`)
@@ -202,8 +204,8 @@ py -3.12 -m venv .venv-cpu
 ```
 
 ```bash
-# Linux / macOS
-python3 -m venv .venv-cpu
+# Linux x86-64 (on minimal Debian/Ubuntu images, install libgl1 and libglib2.0-0 for cv2)
+python3.12 -m venv .venv-cpu
 ./.venv-cpu/bin/python -m pip install --upgrade pip setuptools wheel
 ./.venv-cpu/bin/python -m pip install -r requirements-cpu.txt
 ```
@@ -211,13 +213,15 @@ python3 -m venv .venv-cpu
 ### Option B: NVIDIA CUDA GPU Mode (`requirements-gpu.txt`)
 
 ```powershell
-# Windows PowerShell (CUDA 12.x/13.x + cuDNN 9)
+# Windows PowerShell (NVIDIA driver compatible with CUDA 13)
 py -3.12 -m venv .venv-gpu
 .\.venv-gpu\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
 .\.venv-gpu\Scripts\python.exe -m pip install -r requirements-gpu.txt
 ```
 
 ### Launch Services
+
+Use the chosen environment's Python for the commands below (or activate it first).
 
 1. **Streamlit Multi-Modal Workspace**:
    ```bash
@@ -235,30 +239,18 @@ py -3.12 -m venv .venv-gpu
    ```
    `--models` is an alias for `--model`; either accepts one or more IDs. DarkIR is opt-in. It downloads the authors' checksum-verified [PyTorch checkpoint](https://huggingface.co/Cidaut/DarkIR) (`DarkIR_384.pt`, CC-BY-4.0). It is not an ONNX export: the ONNX restoration path still requires a separately supplied `darkir.onnx` and otherwise uses the OpenCV fallback.
 
-4. **Provision Optional Voice Models (New-Device Setup)**:
-   On a fresh clone, `storage/models/voice/` is empty and the voice engine runs in Tier-1 classical fallback (`weights_missing`). Provision DeepFilterNet3 and MP-SENet weights:
+4. **Provision the Speech Model**: Weights are not bundled. Before enhancing a file or microphone recording, fetch the checkpoint once. Uploading, recording and checking status do not download weights.
 
    ```bash
-   # All voice + vision models (recommended for new devices)
-   python -m utils.setup_models --all
-
-   # Voice weights only
-   python -m utils.setup_models --voice
    python -m utils.setup_voice_models
-
-   # Specific voice model
-   python -m utils.setup_voice_models --model deepfilternet3
-   python -m utils.setup_voice_models --model mp_senet
-
-   # Status check without downloading
    python -m utils.setup_voice_models --check
-   python -m utils.setup_models --check
-
-   # Re-download even if valid weights exist
-   python -m utils.setup_voice_models --force
    ```
 
-   DeepFilterNet3 is fetched from a verified HF release mirror and validated as a real ONNX file (magic bytes + >100 KB). MP-SENet (`mp_senet.safetensors`) is downloaded from JacobLinCool/MP-SENet-VB with resumable retries, atomic temp-file + `os.replace`, and safetensors header validation. Failed downloads are cleaned up; no partial or stub weights are ever left on disk. If a third-party URL is unreachable, the voice engine degrades cleanly to Tier-1 STFT spectral gating / harmonic fallback — never a fake SOTA pass.
+   Setup fetches `last_best_checkpoint.pt` (221,552,019 bytes) and its selector `last_best_checkpoint` from the publisher's [pinned Apache-2.0 release](https://huggingface.co/alibabasglab/MossFormer2_SE_48K/tree/eff8c97925c8bec812af707814b3e5d777fd4503). It checks size and SHA-256 before replacing each file. `--force` re-downloads; an interrupted or corrupt transfer does not replace an existing valid file. Both setup and the worker require the exact pair under `storage/models/voice/checkpoints/MossFormer2_SE_48K/`.
+
+   To choose another root, set `AUTODATA_VOICE_MODEL_DIR` in the environment of both setup and the app, or use `python -m utils.setup_voice_models --model-dir /path/to/voice-root` for setup/check. The root must **contain** `checkpoints/`; it is not the `.pt` path. Without an override, the offline check also recognizes the same verified layout under `~/.cache/autodata_hub/voice/`. `--check` exits nonzero for missing, incomplete or corrupt assets and does not require CUDA or ClearVoice to be installed. A valid checkpoint is not proof of inference.
+
+   `python -m utils.setup_models --voice` uses the same provisioner. `--all` also provisions the default vision models; `--voice --check` checks just voice. No other stored weights are removed.
 
 ## 5. Hardware-Aware `.env` Auto-Tuning for Video Budgets
 
@@ -283,9 +275,9 @@ Existing `.env` keys (secrets, `STORAGE_BASE_DIR`, DB URLs) are preserved; updat
 
 ---
 
-## 6. FastAPI REST & Real-Time Signaling Reference
+## 6. FastAPI REST Reference
 
-Authoritative OpenAPI specification is served live at `http://127.0.0.1:8000/docs` and `/openapi.json`. Live browser audio signaling runs over WebRTC via `streamlit-webrtc` (`WebRtcMode.SENDRECV`) in the Streamlit Voice workspace rather than FastAPI WebSockets.
+Authoritative OpenAPI specification is served at `http://127.0.0.1:8000/docs` and `/openapi.json`. Browser microphone capture belongs to the Streamlit workspace; it does not expose a FastAPI audio streaming endpoint.
 
 ### Authenticated API usage
 
@@ -323,13 +315,12 @@ Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/datasets' -Headers @{ Authorizat
 | `GET` | `/api/v1/jobs/{job_id}/image/{image_name}` | Stream a processed image asset |
 | `GET` | `/api/v1/jobs/{job_id}/export` | Export job output (`csv`, `xlsx`, `pdf`, `json`, `png`, `jpg`, `zip`) |
 | `GET` | `/api/v1/jobs/{job_id}/download-image` | Download processed vision image |
-| `WebRTC` | `autodata-voice-live-webrtc` (`SENDRECV`) | Low-latency (`<20 ms`) live microphone PCM frame denoising & peak limiting |
 
 ---
 
 ## 7. Testing & Verification
 
-Run the automated architecture/security verification, full Python test suite, benchmark profiler, and frontend Vitest + Vite production build (automated in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+[CI](.github/workflows/ci.yml) installs the full CPU profile on Ubuntu/Python 3.12, runs `pip check`, imports ClearVoice without constructing a model, runs the architecture/security verifier and the full Python suite, then separately runs frontend Vitest and the Vite build. Default speech tests use disposable files and test doubles, not the network, real weights or a GPU. The benchmark profiler is a separate local tool, not a CI performance claim.
 
 ```powershell
 $env:STORAGE_BASE_DIR = Join-Path $env:TEMP ("autodata-audit-" + [guid]::NewGuid())
