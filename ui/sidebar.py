@@ -143,6 +143,17 @@ def _clear_workspace_data() -> None:
         "video_processing_tier",
         "video_neural_model",
         "video_color_inspect_idx",
+        "video_custom_exposure",
+        "video_custom_contrast",
+        "video_custom_saturation",
+        "video_custom_temperature",
+        "video_custom_tint",
+        "video_custom_gamma",
+        "video_custom_crf",
+        "video_custom_output_scale",
+        "video_custom_output_fps",
+        "video_custom_preview_frame",
+        "video_custom_preview_error",
     ):
         st.session_state.pop(key, None)
 

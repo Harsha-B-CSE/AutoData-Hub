@@ -31,6 +31,25 @@ def render_tab_video_color(result) -> None:
         st.info("Run the video pipeline to inspect stabilized frames.")
         return
 
+    metrics = result.module_result.metrics
+
+    def _fmt(value) -> str:
+        if isinstance(value, (list, tuple)):
+            return "[" + ", ".join(f"{float(v):.2f}" for v in value) + "]"
+        return f"{float(value):.2f}"
+
+    st.caption(
+        "Applied settings — "
+        f"grading: {'on' if metrics.get('apply_grading') else 'off'}, "
+        f"white balance: {metrics.get('white_balance_method')}, "
+        f"EMA α: {metrics.get('ema_alpha'):.2f}, "
+        f"preset: {metrics.get('color_preset')}, "
+        f"lift: {_fmt(metrics.get('lift'))}, "
+        f"gain: {_fmt(metrics.get('gain'))}, "
+        f"gamma: {_fmt(metrics.get('gamma'))}, "
+        f"saturation: {_fmt(metrics.get('saturation'))}"
+    )
+
     if len(keyframes) > 1:
         frame_idx = st.slider(
             "Inspect Keyframe",

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -142,6 +141,14 @@ def process_video_pipeline(
     gain: ColorTriplet = 1.0,
     saturation: float = 1.0,
     preset: str = "Custom",
+    exposure: float = 0.0,
+    contrast: float = 1.0,
+    temperature: float = 0.0,
+    tint: float = 0.0,
+    crf: int = 18,
+    output_preset: str | None = None,
+    output_scale: float = 1.0,
+    output_fps: float | None = None,
     processing_tier: str = "tier1",
     neural_model: str = "Real-ESRGAN (4x Super-Res)",
     dataset_version: str = "video_upload",
@@ -275,17 +282,23 @@ def process_video_pipeline(
         # Prepare output encode pipe if output_path provided
         encode_pipe = None
         stdin_writer = None
+        output_scale_value = float(output_scale)
+        if not np.isfinite(output_scale_value) or not (0.05 <= output_scale_value <= 1.0):
+            raise ValueError("output_scale must be a finite value in [0.05, 1.0].")
+        encode_width = max(2, 2 * round(out_width * output_scale_value / 2))
+        encode_height = max(2, 2 * round(out_height * output_scale_value / 2))
+        encode_fps = float(output_fps) if output_fps is not None else fps
         if output_path is not None:
             output_path = Path(output_path)
             output_path.parent.mkdir(parents=True, exist_ok=True)
             encode_pipe = create_video_encode_pipe(
                 output_path,
-                out_width,
-                out_height,
-                fps,
+                encode_width,
+                encode_height,
+                encode_fps,
                 use_cuda=gpu_primary,
-                crf=18,
-                preset="p4" if gpu_primary else "medium",
+                crf=crf,
+                preset=output_preset or ("p4" if gpu_primary else "medium"),
                 audio_source_path=video_source,
             )
             stdin_writer = encode_pipe.__enter__()
@@ -333,7 +346,6 @@ def process_video_pipeline(
                 restore = False
 
         # Stream frames with computed capacity limit
-        loop_count = 0
         for extracted in stream_video_frames(
             video_source,
             sample_every_n_frames=sample_every_n_frames,
@@ -342,8 +354,6 @@ def process_video_pipeline(
             hwaccel="cuda" if gpu_primary else None,
             progress=progress,
         ):
-            loop_count += 1
-            print(f"DEBUG: loop iteration {loop_count}, frame_idx={extracted.frame_index}, restore={restore}, neural_frames_enhanced={neural_frames_enhanced}", file=sys.stderr)
             frame_bgr = extracted.image_bgr
             frame_idx = extracted.frame_index
             frames_scanned = max(frames_scanned, frame_idx + 1)
@@ -374,7 +384,6 @@ def process_video_pipeline(
             
             # Neural restoration (if tier2)
             if restore:
-                print(f"DEBUG: calling neural restoration for frame {frame_idx}, frame_bgr id={id(frame_bgr)}", file=sys.stderr)
                 neural_start = time.perf_counter()
                 neural_device = "cuda" if gpu_primary else "cpu"
                 try:
@@ -387,13 +396,11 @@ def process_video_pipeline(
                         strict_neural=True,
                     )
                     neural_seconds += time.perf_counter() - neural_start
-                    print(f"DEBUG: neural restoration result: neural_applied={res.get('neural_applied')}, fallback={res.get('fallback_reason')}, res_image_bgr id={id(res.get('image_bgr')) if res.get('image_bgr') is not None else None}", file=sys.stderr)
                     if res.get("neural_applied"):
                         neural_applied = True
                         neural_runtime = str(res.get("runtime", "onnxruntime"))
                         neural_frames_enhanced += 1
                         frame_bgr = res["image_bgr"]
-                        print(f"DEBUG: after neural restoration, frame_bgr id={id(frame_bgr)}", file=sys.stderr)
                         if frame_bgr.shape != extracted.image_bgr.shape or frame_bgr.dtype != np.uint8:
                             raise ValueError("Restored frame differs from its budgeted layout.")
                         # Explicitly clear res to release reference to restored frame
@@ -401,27 +408,27 @@ def process_video_pipeline(
                     else:
                         neural_fallback_reason = str(res.get("fallback_reason", "neural_unavailable"))
                         restore = False  # Stop trying on first fallback
-                        print(f"DEBUG: restore set to False due to fallback: {neural_fallback_reason}", file=sys.stderr)
                 except RuntimeError as exc:
                     neural_fallback_reason = str(exc)
                     restore = False
-                    print(f"DEBUG: restore set to False due to RuntimeError: {exc}", file=sys.stderr)
                 except Exception as exc:
                     neural_fallback_reason = f"inference_error:{type(exc).__name__}"
                     restore = False
-                    print(f"DEBUG: restore set to False due to Exception: {exc}", file=sys.stderr)
             
             # EMA color balance
             output_frame = stabilizer.step(
                 frame_bgr, is_scene_cut=is_scene_cut, apply_grading=apply_grading,
                 lift=lift, gamma=gamma, gain=gain, saturation=saturation, preset=preset,
+                exposure=exposure, contrast=contrast, temperature=temperature, tint=tint,
             )
             
             # Write to encode pipe
             if stdin_writer is not None:
                 # Ensure correct output size
-                if output_frame.shape[:2] != (out_height, out_width):
-                    output_frame = cv2.resize(output_frame, (out_width, out_height), interpolation=cv2.INTER_AREA)
+                if output_frame.shape[:2] != (encode_height, encode_width):
+                    output_frame = cv2.resize(
+                        output_frame, (encode_width, encode_height), interpolation=cv2.INTER_AREA
+                    )
                 stdin_writer.write(output_frame.tobytes())
             if stdin_writer is None:
                 # Only the sampled-analysis path retains frames; streaming encode
@@ -598,6 +605,10 @@ def process_video_pipeline(
                     "alpha": float(ema_alpha),
                     "method": str(white_balance_method),
                     "preset": str(preset),
+                    "exposure": float(exposure),
+                    "contrast": float(contrast),
+                    "temperature": float(temperature),
+                    "tint": float(tint),
                 },
             )
         )
@@ -685,6 +696,16 @@ def process_video_pipeline(
             "gamma": np.asarray(gamma).tolist(),
             "gain": np.asarray(gain).tolist(),
             "saturation": float(saturation),
+            "exposure": float(exposure),
+            "contrast": float(contrast),
+            "temperature": float(temperature),
+            "tint": float(tint),
+            "output_crf": int(crf),
+            "output_preset": output_preset,
+            "output_scale": float(output_scale),
+            "output_fps": float(output_fps) if output_fps is not None else None,
+            "encode_width": encode_width,
+            "encode_height": encode_height,
             "execution_time_ms": elapsed_ms,
             "stage_times_ms": {
                 "stage_and_decode": 0,

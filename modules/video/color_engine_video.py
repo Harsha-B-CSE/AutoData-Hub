@@ -14,6 +14,77 @@ from modules.image.color_engine import (
 
 
 DEFAULT_EMA_ALPHA = 0.15
+DEFAULT_EXPOSURE = 0.0
+DEFAULT_CONTRAST = 1.0
+DEFAULT_TEMPERATURE = 0.0
+DEFAULT_TINT = 0.0
+DEFAULT_GAMMA = 1.0
+DEFAULT_SATURATION = 1.0
+
+
+def _as_color_vector(value: float | Sequence[float], name: str) -> np.ndarray:
+    """Return a (B, G, R) float vector from a scalar or three-value sequence."""
+    array = np.asarray(value, dtype=np.float32)
+    if array.ndim == 0:
+        array = np.repeat(array, 3)
+    if array.shape != (3,) or not np.all(np.isfinite(array)):
+        raise ValueError(f"{name} must be finite or a finite three-element BGR sequence.")
+    return array.reshape(1, 1, 3)
+
+
+def _apply_tone_adjustments(
+    unit_bgr: np.ndarray,
+    *,
+    exposure: float = DEFAULT_EXPOSURE,
+    contrast: float = DEFAULT_CONTRAST,
+    temperature: float = DEFAULT_TEMPERATURE,
+    tint: float = DEFAULT_TINT,
+    gamma: float | Sequence[float] = DEFAULT_GAMMA,
+    saturation: float = DEFAULT_SATURATION,
+) -> np.ndarray:
+    """Apply per-frame exposure, contrast, temperature, tint, gamma, and saturation.
+
+    All operations are vectorized over one frame and allocate only frame-sized
+    intermediates, so the streaming pipeline keeps its constant O(1) memory.
+    """
+    exposure_value = float(exposure)
+    contrast_value = float(contrast)
+    temperature_value = float(np.clip(float(temperature), -1.0, 1.0))
+    tint_value = float(np.clip(float(tint), -1.0, 1.0))
+    saturation_value = float(saturation)
+    if not np.all(np.isfinite([exposure_value, contrast_value, saturation_value])):
+        raise ValueError("Exposure, contrast, and saturation must be finite.")
+    if contrast_value < 0.0 or saturation_value < 0.0:
+        raise ValueError("Contrast and saturation must be non-negative.")
+
+    unit = unit_bgr
+    if exposure_value:
+        unit = unit * (2.0 ** exposure_value)
+    if temperature_value or tint_value:
+        # BGR order: positive temperature warms (R up, B down); positive tint is magenta.
+        gains = np.array(
+            [
+                1.0 - 0.25 * temperature_value + 0.10 * tint_value,
+                1.0 - 0.10 * tint_value,
+                1.0 + 0.25 * temperature_value + 0.10 * tint_value,
+            ],
+            dtype=np.float32,
+        )
+        unit = unit * gains.reshape(1, 1, 3)
+    if contrast_value != 1.0:
+        unit = (unit - 0.5) * contrast_value + 0.5
+    gamma_vector = _as_color_vector(gamma, "gamma")
+    gamma_vector = np.maximum(gamma_vector, 1e-3)
+    if not np.allclose(gamma_vector, 1.0):
+        unit = np.power(np.clip(unit, 0.0, 1.0), 1.0 / gamma_vector)
+    if saturation_value != 1.0:
+        luma = (
+            unit[:, :, 0:1] * 0.0722
+            + unit[:, :, 1:2] * 0.7152
+            + unit[:, :, 2:3] * 0.2126
+        )
+        unit = luma + (unit - luma) * saturation_value
+    return np.clip(unit, 0.0, 1.0)
 
 
 class TemporalColorStabilizer:
@@ -50,18 +121,25 @@ class TemporalColorStabilizer:
         gain: ColorTriplet = 1.0,
         saturation: float = 1.0,
         preset: str = "Custom",
+        exposure: float = DEFAULT_EXPOSURE,
+        contrast: float = DEFAULT_CONTRAST,
+        temperature: float = DEFAULT_TEMPERATURE,
+        tint: float = DEFAULT_TINT,
     ) -> np.ndarray:
         """Compute smoothed gains g_t = alpha * g_raw + (1 - alpha) * g_{t-1} and apply."""
         if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
             raise ValueError("A non-empty frame is required.")
 
-        raw_gains = compute_white_balance_gains(frame_bgr, method=self.method)
-        if self._ema_gains is None or is_scene_cut:
-            smoothed_gains = raw_gains.copy()
+        if str(self.method).strip().lower() == "none":
+            smoothed_gains = np.ones(3, dtype=np.float32)
         else:
-            smoothed_gains = (
-                self.alpha * raw_gains + (1.0 - self.alpha) * self._ema_gains
-            ).astype(np.float32)
+            raw_gains = compute_white_balance_gains(frame_bgr, method=self.method)
+            if self._ema_gains is None or is_scene_cut:
+                smoothed_gains = raw_gains.copy()
+            else:
+                smoothed_gains = (
+                    self.alpha * raw_gains + (1.0 - self.alpha) * self._ema_gains
+                ).astype(np.float32)
 
         self._ema_gains = smoothed_gains
         if self._record_history:
@@ -74,23 +152,36 @@ class TemporalColorStabilizer:
             bgr = frame_bgr
             alpha_chan = None
 
+        preset_name = str(preset or "Custom")
         unit = bgr.astype(np.float32) / 255.0
         balanced = np.clip(unit * smoothed_gains.reshape(1, 1, 3), 0.0, 1.0)
-        out_bgr = np.round(balanced * 255.0).astype(np.uint8)
+        toned = _apply_tone_adjustments(
+            balanced,
+            exposure=exposure,
+            contrast=contrast,
+            temperature=temperature,
+            tint=tint,
+            gamma=gamma,
+            saturation=saturation,
+        )
+        out_bgr = np.round(toned * 255.0).astype(np.uint8)
         if alpha_chan is not None:
             out_frame = np.dstack([out_bgr, alpha_chan])
         else:
             out_frame = out_bgr
 
-        if apply_grading or preset != "Custom":
-            out_frame = apply_color_grading(
-                out_frame,
-                lift=lift,
-                gamma=gamma,
-                gain=gain,
-                saturation=saturation,
-                preset=preset,
-            )
+        if preset_name == "Custom":
+            if apply_grading:
+                out_frame = apply_color_grading(
+                    out_frame,
+                    lift=lift,
+                    gamma=1.0,
+                    gain=gain,
+                    saturation=1.0,
+                    preset="Custom",
+                )
+        else:
+            out_frame = apply_color_grading(out_frame, preset=preset_name)
         return out_frame
 
 
@@ -106,6 +197,10 @@ def apply_temporal_color_balance(
     gain: ColorTriplet = 1.0,
     saturation: float = 1.0,
     preset: str = "Custom",
+    exposure: float = DEFAULT_EXPOSURE,
+    contrast: float = DEFAULT_CONTRAST,
+    temperature: float = DEFAULT_TEMPERATURE,
+    tint: float = DEFAULT_TINT,
 ) -> Dict[str, Any]:
     """Apply EMA-smoothed white balance and optional color grading across frames."""
     if not frames:
@@ -126,6 +221,10 @@ def apply_temporal_color_balance(
             gain=gain,
             saturation=saturation,
             preset=preset,
+            exposure=exposure,
+            contrast=contrast,
+            temperature=temperature,
+            tint=tint,
         )
         stabilized_frames.append(stabilized)
 
@@ -133,6 +232,10 @@ def apply_temporal_color_balance(
         "alpha": stabilizer.alpha,
         "method": stabilizer.method,
         "preset": preset,
+        "exposure": float(exposure),
+        "contrast": float(contrast),
+        "temperature": float(temperature),
+        "tint": float(tint),
         "frames": stabilized_frames,
         "gain_history": stabilizer.gain_history,
         "frame_count": len(stabilized_frames),

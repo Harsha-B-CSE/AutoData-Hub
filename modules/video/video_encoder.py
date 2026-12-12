@@ -121,15 +121,15 @@ def _timed_frames(media, stream, rate=None):
     yield at, span, previous
 
 
-def _render(frame, sar, stabilizer, previous_hist, threshold, grading):
+def _render(frame, sar, stabilizer, previous_hist, threshold, grading, canvas_width, canvas_height):
     rotation = frame.rotation % 360
     if rotation % 90:
         raise ValueError("Only right-angle display rotations can be exported.")
     ratio = Fraction(frame.width, frame.height) * sar
     if rotation in (90, 270):
         ratio = 1 / ratio
-    width = max(2, 2 * round(min(_WIDTH, _HEIGHT * ratio) / 2))
-    height = max(2, 2 * round(min(_HEIGHT, _WIDTH / ratio) / 2))
+    width = max(2, 2 * round(min(canvas_width, canvas_height * ratio) / 2))
+    height = max(2, 2 * round(min(canvas_height, canvas_width / ratio) / 2))
     # Never grade magnified pixels or include the matte in the histogram/white balance.
     raw_width, raw_height = (height, width) if rotation in (90, 270) else (width, height)
     image = frame.to_ndarray(format="bgr24", width=min(raw_width, frame.width),
@@ -137,8 +137,8 @@ def _render(frame, sar, stabilizer, previous_hist, threshold, grading):
     hist = compute_hsv_histogram(image)
     cut = previous_hist is not None and compare_histograms_pearson(previous_hist, hist) < threshold
     image = stabilizer.step(image, is_scene_cut=cut, **grading)
-    canvas = np.zeros((_HEIGHT, _WIDTH, 3), dtype=np.uint8)
-    x, y = (_WIDTH - width) // 2, (_HEIGHT - height) // 2
+    canvas = np.zeros((canvas_height, canvas_width, 3), dtype=np.uint8)
+    x, y = (canvas_width - width) // 2, (canvas_height - height) // 2
     cv2.resize(np.rot90(image, rotation // 90), (width, height), dst=canvas[y:y + height, x:x + width])
     rendered = av.VideoFrame.from_numpy_buffer(canvas, format="bgr24").reformat(
         format="yuv420p", dst_colorspace="ITU709", threads=1,
@@ -177,12 +177,22 @@ def _aligned_audio(frame, at, span, cursor, time_base):
     yield frame
 
 
-def encode_processed_video(source_path: Path, destination: Path, result: VideoTransformResult) -> None:
+def encode_processed_video(
+    source_path: Path,
+    destination: Path,
+    result: VideoTransformResult,
+    *,
+    crf: int | None = None,
+    preset: str | None = None,
+    output_scale: float | None = None,
+    output_fps: float | None = None,
+) -> None:
     """Encode all frames of the primary video and preserve its primary audio on a shared clock.
 
     `destination` must be an absent or empty private staging MP4, never a published file.
     Sampling caps are not encoding caps. Decode errors, inconsistent timing and safety limits
-    raise instead of returning a shortened deliverable.
+    raise instead of returning a shortened deliverable. CRF, encoder preset, output scale,
+    and an optional FPS cap are read from an explicit argument or the pipeline metrics.
     """
     source_path, destination = Path(source_path), Path(destination)
     if not source_path.is_file() or not 0 < source_path.stat().st_size <= MAX_UPLOAD_BYTES:
@@ -202,6 +212,24 @@ def encode_processed_video(source_path: Path, destination: Path, result: VideoTr
         grading["preset"] = metrics["color_preset"]
     except KeyError as exc:
         raise ValueError(f"Missing pipeline color/scene setting {exc}; rerun video analysis.") from exc
+    grading.update({
+        "exposure": float(metrics.get("exposure", 0.0)),
+        "contrast": float(metrics.get("contrast", 1.0)),
+        "temperature": float(metrics.get("temperature", 0.0)),
+        "tint": float(metrics.get("tint", 0.0)),
+    })
+    quality = int(crf if crf is not None else metrics.get("output_crf", 21))
+    quality = max(0, min(51, quality))
+    encoder_preset = str(preset or metrics.get("output_preset") or "veryfast")
+    scale = float(output_scale if output_scale is not None else metrics.get("output_scale", 1.0))
+    if not np.isfinite(scale) or not (0.05 <= scale <= 1.0):
+        raise ValueError("output_scale must be a finite value in [0.05, 1.0].")
+    canvas_width = max(2, 2 * round(_WIDTH * scale / 2))
+    canvas_height = max(2, 2 * round(_HEIGHT * scale / 2))
+    target_fps = output_fps if output_fps is not None else metrics.get("output_fps")
+    target_fps = float(target_fps) if target_fps is not None else None
+    if target_fps is not None and (not np.isfinite(target_fps) or target_fps <= 0):
+        raise ValueError("output_fps must be a positive finite value.")
 
     with ExitStack() as stack:
         media = stack.enter_context(av.open(str(source_path), options=_INPUT_OPTIONS))
@@ -212,6 +240,8 @@ def encode_processed_video(source_path: Path, destination: Path, result: VideoTr
         rate = Fraction(video.average_rate or video.guessed_rate or 0)
         if not 0 < rate <= 120 or video.frames > _MAX_FRAMES or (media.duration or 0) > _MAX_SECONDS * av.time_base:
             raise ValueError("Source exceeds the full-encode rate, frame or duration limit.")
+        fps_cap = target_fps if target_fps is not None and target_fps < float(rate) - 1e-6 else None
+        next_video_at = 0.0
         sar = Fraction(video.sample_aspect_ratio or 1)
         if not Fraction(1, 64) <= sar <= 64:
             raise ValueError("Invalid source sample aspect ratio.")
@@ -239,13 +269,13 @@ def encode_processed_video(source_path: Path, destination: Path, result: VideoTr
                 "movflags": "+faststart", "movie_timescale": str(_VIDEO_CLOCK.denominator),
             }) as output:
                 picture = output.add_stream("libx264", rate=rate)
-                picture.width, picture.height, picture.pix_fmt = _WIDTH, _HEIGHT, "yuv420p"
+                picture.width, picture.height, picture.pix_fmt = canvas_width, canvas_height, "yuv420p"
                 picture.time_base = picture.codec_context.time_base = _VIDEO_CLOCK
                 picture.codec_context.thread_count = 2
                 picture.codec_context.flags |= av.codec.context.Flags.frame_duration
                 picture.codec_context.colorspace = picture.codec_context.color_range = 1  # BT.709 matrix, TV range
                 picture.codec_context.sample_aspect_ratio = Fraction(1)
-                picture.options = {"preset": "veryfast", "tune": "zerolatency", "crf": "21",
+                picture.options = {"preset": encoder_preset, "tune": "zerolatency", "crf": str(quality),
                                    "maxrate": "12M", "bufsize": "12M"}
                 soundtrack = output.add_stream("aac", rate=_AUDIO_RATE)
                 soundtrack.layout = "mono" if audio is None or audio.channels == 1 else "stereo"
@@ -274,8 +304,16 @@ def encode_processed_video(source_path: Path, destination: Path, result: VideoTr
                         raise ValueError("Invalid timestamp or full-encode duration limit exceeded.")
                     latest = max(end, latest)
                     if isinstance(frame, av.VideoFrame):
+                        at_seconds = float(at)
+                        if fps_cap is not None:
+                            if at_seconds + 1e-9 < next_video_at:
+                                continue
+                            next_video_at = at_seconds + 1.0 / fps_cap
                         video_count += 1
-                        graded, hist = _render(frame, sar, stabilizer, hist, threshold, grading)
+                        graded, hist = _render(
+                            frame, sar, stabilizer, hist, threshold, grading,
+                            canvas_width, canvas_height,
+                        )
                         graded.pts, graded.time_base = round(at / _VIDEO_CLOCK), _VIDEO_CLOCK
                         graded.duration = round(end / _VIDEO_CLOCK) - graded.pts
                         if graded.duration <= 0:
