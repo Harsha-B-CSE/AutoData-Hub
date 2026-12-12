@@ -707,9 +707,17 @@ def _render_anomaly_table(df: pd.DataFrame) -> None:
         st.success("No anomalies detected with current configuration.")
         return
 
-    # Show relevant columns: anomaly score, vote count, per-detector flags, and key features
-    display_cols = ["anomaly_score_ensemble", "anomaly_vote_count"]
-    for det in ["anomaly_isolation_forest", "anomaly_lof", "anomaly_one_class_svm"]:
+    # A raw upload may already carry an ``anomaly_flag`` column without the
+    # ensemble score/vote columns. Build the table from the columns actually
+    # present so viewing that dataset cannot raise a KeyError.
+    display_cols = ["anomaly_flag"]
+    for det in (
+        "anomaly_score_ensemble",
+        "anomaly_vote_count",
+        "anomaly_isolation_forest",
+        "anomaly_lof",
+        "anomaly_one_class_svm",
+    ):
         if det in anom_df.columns:
             display_cols.append(det)
 
@@ -720,10 +728,14 @@ def _render_anomaly_table(df: pd.DataFrame) -> None:
         and not str(c).startswith("anomaly_")
         and not str(c).endswith("_is_missing")
     ][:5]
-    display_cols.extend(numeric_cols)
+    display_cols.extend(c for c in numeric_cols if c not in display_cols)
+
+    table = anom_df.loc[:, display_cols]
+    if "anomaly_score_ensemble" in table.columns:
+        table = table.sort_values("anomaly_score_ensemble", ascending=False)
 
     st.dataframe(
-        anom_df[display_cols].sort_values("anomaly_score_ensemble", ascending=False).head(50),
+        table.head(50),
         width="stretch",
         height=300,
     )
