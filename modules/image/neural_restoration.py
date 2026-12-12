@@ -17,10 +17,31 @@ from modules.image.adaptive import apply_conservative_unsharp_mask
 from modules.image.clahe_contrast import apply_clahe_contrast
 from modules.image.denoiser import apply_bilateral_denoise
 from modules.image.gpu_manager import (
+    get_cached_hardware_context,
     get_vision_execution_context,
     get_vision_inference_session,
     move_torch_tensor_to_vision_device,
 )
+
+
+def get_optimal_tile_size(vram_total_mb: int | None = None) -> tuple[int, int]:
+    """
+    Return (tile_size, overlap) for tiled neural inference based on VRAM.
+    
+    Args:
+        vram_total_mb: Total VRAM in MB. If None, queries from hardware context.
+    
+    Returns:
+        (tile_size, overlap) where tile_size is 384 (<=6GB) or 768 (>6GB),
+        and overlap is always 32px for feathering.
+    """
+    if vram_total_mb is None:
+        hw_ctx = get_cached_hardware_context()
+        vram_total_mb = hw_ctx.get("vram_total_mb")
+    
+    if vram_total_mb is None or vram_total_mb <= 6144:  # <= 6 GB (e.g., RTX 2050)
+        return 384, 32
+    return 768, 32  # > 6 GB (e.g., RTX 3060+)
 
 
 MODEL_REGISTRY = {
@@ -126,6 +147,7 @@ MODEL_REGISTRY = {
     },
     "DarkIR (Low-Light Deblur)": {
         "filename": "darkir.onnx",
+        "pytorch_filename": "DarkIR_384.pt",
         "task": "low_light_restoration",
         "native_scale": 1,
         "sha256": None,
@@ -570,14 +592,117 @@ def _restore_with_session(
     }
 
 
+def _run_pytorch_darkir(
+    image_bgr: np.ndarray,
+    scale_factor: int,
+    model_name: str,
+    execution_context: Mapping[str, Any] | None = None,
+) -> tuple[np.ndarray, Dict[str, Any]]:
+    """Run DarkIR PyTorch model with FP16 CUDA inference and tiled processing."""
+    import torch  # type: ignore
+    
+    config = MODEL_REGISTRY[model_name]
+    model_root = _model_root()
+    pt_path = model_root / config.get("pytorch_filename", "DarkIR_384.pt")
+    
+    if not pt_path.is_file():
+        raise FileNotFoundError(f"DarkIR PyTorch model not found: {pt_path}")
+    
+    # Load model
+    model = torch.jit.load(str(pt_path), map_location="cpu")
+    model.eval()
+    
+    # Move to CUDA if available
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    model.to(device)
+    
+    # Get optimal tile size based on VRAM
+    hw_ctx = get_cached_hardware_context()
+    vram_total_mb = hw_ctx.get("vram_total_mb")
+    tile_size, overlap = get_optimal_tile_size(vram_total_mb)
+    
+    alpha = image_bgr[:, :, 3] if image_bgr.shape[2] == 4 else None
+    bgr = image_bgr[:, :, :3]
+    original_height, original_width = bgr.shape[:2]
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    
+    # Pad to tile multiple
+    pad_h = (tile_size - original_height % tile_size) % tile_size
+    pad_w = (tile_size - original_width % tile_size) % tile_size
+    if pad_h or pad_w:
+        rgb = cv2.copyMakeBorder(rgb, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
+    padded_h, padded_w = rgb.shape[:2]
+    
+    # Process tiles with overlap
+    stride = tile_size - 2 * overlap
+    output = np.zeros((padded_h, padded_w, 3), dtype=np.float32)
+    weights = np.zeros((padded_h, padded_w, 1), dtype=np.float32)
+    
+    # Feather kernel for overlap blending
+    feather = np.linspace(0, 1, overlap, dtype=np.float32)
+    feather_kernel = np.outer(feather, feather)[..., None]
+    
+    with torch.no_grad():
+        autocast = torch.autocast(device_type="cuda", dtype=torch.float16) if device.type == "cuda" else torch.no_grad()
+        with autocast:
+            for y in range(0, padded_h - tile_size + 1, stride):
+                for x in range(0, padded_w - tile_size + 1, stride):
+                    tile = rgb[y:y+tile_size, x:x+tile_size]
+                    tile_tensor = torch.from_numpy(tile.transpose(2, 0, 1)).unsqueeze(0).float() / 255.0
+                    tile_tensor = tile_tensor.to(device, non_blocking=True)
+                    
+                    out_tile = model(tile_tensor)
+                    out_tile = out_tile[0].cpu().float().numpy().transpose(1, 2, 0)
+                    out_tile = np.clip(out_tile, 0.0, 1.0)
+                    
+                    # Apply feathering at overlap regions
+                    if y > 0:
+                        out_tile[:overlap] *= feather_kernel
+                    if y + tile_size < padded_h:
+                        out_tile[-overlap:] *= feather_kernel[::-1]
+                    if x > 0:
+                        out_tile[:, :overlap] *= feather_kernel.T
+                    if x + tile_size < padded_w:
+                        out_tile[:, -overlap:] *= feather_kernel.T[::-1]
+                    
+                    output[y:y+tile_size, x:x+tile_size] += out_tile
+                    weights[y:y+tile_size, x:x+tile_size] += 1.0
+    
+    # Normalize and crop
+    np.maximum(weights, 1.0, out=weights)
+    output /= weights
+    output = output[:original_height, :original_width]
+    
+    # Convert to uint8 BGR
+    output = (output * 255.0).round().clip(0, 255).astype(np.uint8)
+    restored_bgr = cv2.cvtColor(output, cv2.COLOR_RGB2BGR)
+    
+    # Handle scale factor
+    target_size = (original_width * scale_factor, original_height * scale_factor)
+    if restored_bgr.shape[1::-1] != target_size:
+        restored_bgr = cv2.resize(restored_bgr, target_size, interpolation=cv2.INTER_LANCZOS4)
+    if alpha is not None:
+        resized_alpha = cv2.resize(alpha, target_size, interpolation=cv2.INTER_LINEAR)
+        restored_bgr = np.dstack([restored_bgr, resized_alpha])
+    
+    return restored_bgr, {
+        "graph_scale": 1,
+        "native_scale": 1,
+        "post_resized": scale_factor != 1,
+        "tiled": True,
+        "tile_overlap": overlap,
+    }
+
+
 def run_neural_restoration(
     image_bgr: np.ndarray,
     model_name: str,
     scale_factor: int = 2,
     device: str | None = None,
     execution_context: Mapping[str, Any] | None = None,
+    strict_neural: bool = False,
 ) -> Dict[str, Any]:
-    """Run a trusted ONNX restoration model or return an explicit OpenCV fallback."""
+    """Run a trusted ONNX/PyTorch restoration model or raise explicit error on failure."""
     started = time.perf_counter()
     image_bgr = _validate_image(image_bgr)
     if model_name not in MODEL_REGISTRY:
@@ -602,6 +727,49 @@ def run_neural_restoration(
             started,
         )
     if not model_status["weights_available"]:
+        # Check for DarkIR PyTorch fallback
+        config = MODEL_REGISTRY[model_name]
+        if config.get("pytorch_filename"):
+            model_root = _model_root()
+            pt_path = model_root / config["pytorch_filename"]
+            if pt_path.is_file() and device == "cuda":
+                try:
+                    restored_bgr, geometry = _run_pytorch_darkir(
+                        image_bgr, scale_factor, model_name, execution_context
+                    )
+                    return {
+                        "image_bgr": restored_bgr,
+                        "status": "success",
+                        "neural_applied": True,
+                        "fallback_applied": False,
+                        "fallback_reason": None,
+                        "message": f"Applied {model_name} using PyTorch ({config['pytorch_filename']}, FP16 CUDA).",
+                        "model_name": model_name,
+                        "scale_factor": scale_factor,
+                        "requested_device": device,
+                        "device": "cuda",
+                        "runtime": "pytorch",
+                        "providers": [],
+                        "provider_fallback": False,
+                        "device_name": model_status["device_name"],
+                        "execution_provider": "PyTorch CUDA",
+                        **geometry,
+                        "model_path": str(pt_path),
+                        "latency_ms": (time.perf_counter() - started) * 1000.0,
+                    }
+                except (RuntimeError, MemoryError) as exc:
+                    if "out of memory" in str(exc).lower() or isinstance(exc, MemoryError):
+                        if strict_neural:
+                            raise RuntimeError(f"{model_name} PyTorch inference OOM: {exc}") from exc
+                        return _fallback_result(
+                            image_bgr,
+                            model_name,
+                            scale_factor,
+                            device,
+                            "out_of_memory",
+                            started,
+                        )
+                    raise
         return _fallback_result(
             image_bgr,
             model_name,
@@ -625,13 +793,14 @@ def run_neural_restoration(
         if provider == "CPUExecutionProvider" or device == "cuda"
     ]
     if not providers:
+        if strict_neural:
+            raise RuntimeError(f"No ONNX Runtime providers available for {model_name}")
         return _fallback_result(
             image_bgr,
             model_name,
             scale_factor,
             device,
-            "cpu_provider_unavailable" if model_status["runtime_available"]
-            else "onnxruntime_unavailable",
+            "onnxruntime_unavailable",
             started,
         )
 
@@ -675,9 +844,9 @@ def run_neural_restoration(
     except ImageMemoryError:
         # A deliberate budget refusal must not trigger another large allocation.
         raise
-    except MemoryError:
-        # The helper's frame has unwound, releasing the neural buffers, so this
-        # compact path can succeed where the neural accumulation could not.
+    except MemoryError as exc:
+        if strict_neural:
+            raise RuntimeError(f"{model_name} ONNX inference OOM: {exc}") from exc
         return _fallback_result(
             image_bgr,
             model_name,
@@ -687,6 +856,8 @@ def run_neural_restoration(
             started,
         )
     except Exception as exc:
+        if strict_neural:
+            raise RuntimeError(f"{model_name} inference failed: {type(exc).__name__}: {exc}") from exc
         return _fallback_result(
             image_bgr,
             model_name,

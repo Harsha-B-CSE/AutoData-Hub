@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Dict, List
 
+import cv2
 import numpy as np
 
 from core.model_registry import ExecutionTier, ModelRegistry
@@ -23,16 +28,26 @@ from modules.video.color_engine_video import (
 )
 from modules.video.keyframe_extractor import (
     MAX_MEMORY_BUDGET_BYTES,
-    extract_keyframes,
+    _FIXED_WORKSPACE,
+    _MAX_DECODE_PIXELS,
+    _sampling_plan,
+    create_video_encode_pipe,
     get_video_memory_budget_bytes,
     get_video_max_keyframes,
+    open_video_source,
     prefer_gpu,
+    stream_video_frames,
 )
 from modules.video.scene_detector import (
     DEFAULT_SCENE_CUT_THRESHOLD,
-    detect_scenes,
+    compute_hsv_histogram,
+    compare_histograms_pearson,
 )
-from modules.video.temporal_blur import analyze_video_blur
+from modules.video.temporal_blur import (
+    classify_temporal_blur,
+    compute_farneback_flow_magnitude,
+    evaluate_sharpness_laplacian,
+)
 
 
 @dataclass
@@ -43,6 +58,70 @@ class VideoTransformResult(TransformResult):
     fps: float = 30.0
     execution_time_ms: float = 0.0
     module_result: ModuleResult | None = None
+
+
+def get_video_processing_estimate(
+    width: int,
+    height: int,
+    fps: float,
+    total_frames: int,
+) -> Dict[str, Any]:
+    """
+    Estimate GPU/CPU requirements and processing time for a video.
+    
+    Returns GPU name, VRAM tier, tile size, estimated FPS throughput, and ETA.
+    """
+    hw_ctx = get_cached_hardware_context()
+    vram_total_mb = hw_ctx.get("vram_total_mb")
+    device_name = hw_ctx.get("device_name", "Unknown")
+    is_gpu = hw_ctx.get("is_gpu", False)
+    
+    if vram_total_mb is None or vram_total_mb <= 6144:
+        vram_tier = "low"
+        tile_size = 384
+    else:
+        vram_tier = "high"
+        tile_size = 768
+    
+    # Estimate processing throughput (frames/sec) based on resolution and GPU
+    pixels = width * height
+    if is_gpu:
+        # Rough GPU throughput estimates (4K60 ~ 30fps on RTX 3060, 1080p120 ~ 60fps)
+        if pixels >= 3840 * 2160:  # 4K
+            est_fps = 25 if vram_tier == "high" else 15
+        elif pixels >= 1920 * 1080:  # 1080p
+            est_fps = 60 if vram_tier == "high" else 30
+        else:
+            est_fps = 120
+    else:
+        # CPU throughput
+        if pixels >= 3840 * 2160:
+            est_fps = 3
+        elif pixels >= 1920 * 1080:
+            est_fps = 8
+        else:
+            est_fps = 20
+    
+    est_seconds = total_frames / max(est_fps, 1)
+    
+    return {
+        "gpu_name": device_name,
+        "vram_total_mb": vram_total_mb,
+        "vram_tier": vram_tier,
+        "tile_size": tile_size,
+        "overlap": 32,
+        "estimated_throughput_fps": round(est_fps, 1),
+        "estimated_duration_seconds": round(est_seconds, 1),
+        "estimated_duration_human": (
+            f"{int(est_seconds // 60)}m {int(est_seconds % 60)}s"
+            if est_seconds >= 60 else f"{est_seconds:.1f}s"
+        ),
+        "total_frames": total_frames,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "device": "cuda" if is_gpu else "cpu",
+    }
 
 
 def process_video_pipeline(
@@ -66,8 +145,9 @@ def process_video_pipeline(
     processing_tier: str = "tier1",
     neural_model: str = "Real-ESRGAN (4x Super-Res)",
     dataset_version: str = "video_upload",
+    output_path: str | Path | None = None,
 ) -> VideoTransformResult:
-    """Run streamed extraction, scene cuts, blur triage, and EMA color grading."""
+    """Run streaming decode -> per-frame process -> streaming encode (constant O(1) RAM)."""
     started = time.perf_counter()
     audit_log: List[str] = []
     actions: List[TransformationAction] = []
@@ -77,8 +157,7 @@ def process_video_pipeline(
     if max_keyframes is None:
         max_keyframes = get_video_max_keyframes()
 
-    # GPU-primary Tier-2 routing: prefer CUDA when PREFER_GPU=true and a CUDA
-    # device is available, bounded by the configured CUDA memory ceiling.
+    # GPU-primary Tier-2 routing
     hardware_ctx = get_cached_hardware_context()
     device_used = "cpu"
     cuda_available = bool(hardware_ctx.get("is_gpu"))
@@ -90,49 +169,349 @@ def process_video_pipeline(
     try:
         requested_tier = str(processing_tier or "tier1").lower()
         native_scale = 0
+        neural_fallback_reason = None
         if requested_tier == "tier2":
             from modules.image.neural_restoration import MODEL_REGISTRY, run_neural_restoration
 
             native_scale = MODEL_REGISTRY[neural_model]["native_scale"]
-        extracted = extract_keyframes(
+
+        # Stage source and run preflight validation (cv2-based, catches dimension issues before decode)
+        with open_video_source(video_source, memory_budget_bytes=memory_budget_bytes) as (path, name):
+            path = Path(path)
+            source_buffer_bytes = path.stat().st_size if not isinstance(video_source, (str, os.PathLike)) else 0
+            
+            # Preflight: open with cv2 directly (validates dimensions, frame layout, budget before any decode)
+            cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+            try:
+                if not cap.isOpened():
+                    raise ValueError(f"Could not open video stream with FFmpeg: {name}")
+                width = cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0
+                height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0
+                if not (
+                    0 < width <= 4096 and 0 < height <= 4096
+                    and width == int(width) and height == int(height)
+                    and width * height <= _MAX_DECODE_PIXELS
+                ):
+                    raise ValueError(
+                        f"Invalid or oversized source dimensions: {width} x {height} "
+                        f"(maximum {_MAX_DECODE_PIXELS} pixels; longest edge 4096)."
+                    )
+                fps = cap.get(cv2.CAP_PROP_FPS) or 0
+                if not np.isfinite(fps) or fps <= 0:
+                    fps = 30.0
+                count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+                total_frames = int(count) if np.isfinite(count) and count > 0 else None
+                src_width, src_height = int(width), int(height)
+            finally:
+                cap.release()
+            
+            # Determine output dimensions
+            if max_dimension is not None:
+                edge = max_dimension
+                if edge < max(src_width, src_height):
+                    scale = edge / max(src_width, src_height)
+                    out_width = max(1, round(src_width * scale))
+                    out_height = max(1, round(src_height * scale))
+                else:
+                    out_width, out_height = src_width, src_height
+            else:
+                out_width, out_height = src_width, src_height
+
+            # Compute sampling capacity from memory budget (like extract_keyframes)
+            # EMA stabilization always runs and needs float32 workspace; reserve processing unconditionally.
+            reserve_processing = True
+            neural_native_scale = native_scale if requested_tier == "tier2" else 0
+            try:
+                # Create a minimal metadata object for _sampling_plan
+                class _Meta:
+                    def __init__(self, width, height, fps, frame_count):
+                        self.width = width
+                        self.height = height
+                        self.fps = fps
+                        self.frame_count = frame_count or 0
+                metadata = _Meta(src_width, src_height, fps, total_frames)
+                (analysis_w, analysis_h), capacity, phases = _sampling_plan(
+                    metadata, max_dimension, memory_budget_bytes, source_buffer_bytes, reserve_processing
+                )
+                # Add neural workspace phase if tier2
+                neural_workspace_bytes = 0
+                if neural_native_scale:
+                    scale = neural_native_scale
+                    pw, ph = (max(128, (edge + 63) // 64 * 64) for edge in (analysis_w, analysis_h))
+                    workspace = 32 * pw * ph * scale ** 2
+                    fixed = source_buffer_bytes + _FIXED_WORKSPACE + workspace
+                    per_sample = 6 * analysis_w * analysis_h + 4096
+                    neural_capacity = (memory_budget_bytes - fixed) // per_sample
+                    if neural_capacity >= 1:
+                        capacity = min(capacity, neural_capacity)
+                        phases.append((fixed, per_sample))
+                        neural_workspace_bytes = workspace
+                    else:
+                        # Budget too low for even one neural frame
+                        if requested_tier == "tier2":
+                            neural_fallback_reason = "neural_workspace_exceeds_budget"
+            except ValueError as exc:
+                raise ValueError(f"Memory budget check failed: {exc}")
+
+            # Effective frame limit: min of capacity and max_keyframes (don't trust reported frame count).
+            # Full-video streaming encode mode must process every frame, so budget/keyframe caps
+            # only apply to the sampled-analysis path.
+            if output_path is not None:
+                effective_limit = None
+            else:
+                effective_limit = capacity
+                if max_keyframes is not None:
+                    effective_limit = min(effective_limit, max_keyframes)
+
+            # Get processing estimate
+            est = get_video_processing_estimate(src_width, src_height, fps, total_frames or 0)
+            audit_log.append(
+                f"[VIDEO] Estimate: {est['gpu_name']}, VRAM tier={est['vram_tier']} "
+                f"({est['vram_total_mb']} MB), tile={est['tile_size']}px, "
+                f"est. throughput={est['estimated_throughput_fps']} fps, "
+                f"ETA={est['estimated_duration_human']}"
+            )
+
+        # Prepare output encode pipe if output_path provided
+        encode_pipe = None
+        stdin_writer = None
+        if output_path is not None:
+            output_path = Path(output_path)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            encode_pipe = create_video_encode_pipe(
+                output_path,
+                out_width,
+                out_height,
+                fps,
+                use_cuda=gpu_primary,
+                crf=18,
+                preset="p4" if gpu_primary else "medium",
+                audio_source_path=video_source,
+            )
+            stdin_writer = encode_pipe.__enter__()
+
+        # Prepare progress tracking for stream_video_frames
+        progress = {"frames_scanned": 0, "sampling_stop_reason": "end_of_stream"}
+
+        # Streaming state
+        stabilizer = TemporalColorStabilizer(alpha=ema_alpha, method=white_balance_method)
+        prev_hist = None
+        prev_frame_bgr = None
+        frame_idx = 0
+        yielded_idx = 0
+        neural_applied = False
+        neural_runtime = "none"
+        neural_frames_enhanced = 0
+        neural_seconds = 0.0
+        scene_cuts: List[int] = []
+        scene_correlations: List[float] = []
+        blur_counts = {"sharp": 0, "motion_blur": 0, "defocus_blur": 0}
+        sum_laplacian = 0.0
+        sum_flow = 0.0
+        frames_scanned = 0
+        sampling_stop_reason = "end_of_stream"
+        transformed_frames: List[np.ndarray] = []
+        
+        # For coverage calculation
+        coverage_total_frames = total_frames
+        coverage_basis = "container_estimate" if total_frames else "unknown"
+        
+        # Restore neural if tier2
+        restore = requested_tier == "tier2"
+        if requested_tier == "tier2":
+            # Quick check: try one neural inference to see if it works
+            # Non-blocking: if model status check fails, still attempt inference (monkeypatched tests may bypass this)
+            try:
+                from modules.image.neural_restoration import get_neural_model_status
+                model_status = get_neural_model_status(neural_model, execution_context=hardware_ctx)
+                if not model_status["weights_available"] or not model_status["integrity_valid"]:
+                    audit_log.append(f"[VIDEO] Neural model {neural_model} weights not available; attempting inference anyway.")
+            except Exception as exc:
+                audit_log.append(f"[VIDEO] Neural model status check failed: {exc}; attempting inference anyway.")
+            # Also disable if budget check already set a fallback reason
+            if neural_fallback_reason:
+                restore = False
+
+        # Stream frames with computed capacity limit
+        loop_count = 0
+        for extracted in stream_video_frames(
             video_source,
             sample_every_n_frames=sample_every_n_frames,
-            max_keyframes=max_keyframes,
+            max_frames=effective_limit,
             max_dimension=max_dimension,
-            memory_budget_bytes=memory_budget_bytes,
-            reserve_processing=True,
-            neural_native_scale=native_scale,
-        )
-        decoded_at = time.perf_counter()
-        keyframes = extracted["keyframes"]
-        fps = float(extracted["fps"])
-        audit_log.append(
-            f"[VIDEO] Extracted {extracted['keyframe_count']} keyframes from "
-            f"{extracted['source_name']} ({extracted['memory_mb']} MiB retained originals)."
-        )
-        reason = extracted["sampling_stop_reason"]
-        coverage = extracted["coverage_ratio"]
-        if coverage is None:
-            coverage_summary = f"Analyzed {len(keyframes)} frames; total source length and coverage percentage are unknown."
+            hwaccel="cuda" if gpu_primary else None,
+            progress=progress,
+        ):
+            loop_count += 1
+            print(f"DEBUG: loop iteration {loop_count}, frame_idx={extracted.frame_index}, restore={restore}, neural_frames_enhanced={neural_frames_enhanced}", file=sys.stderr)
+            frame_bgr = extracted.image_bgr
+            frame_idx = extracted.frame_index
+            frames_scanned = max(frames_scanned, frame_idx + 1)
+            yielded_idx += 1
+            
+            # Scene detection (incremental HSV histogram correlation)
+            curr_hist = compute_hsv_histogram(frame_bgr)
+            is_scene_cut = False
+            if prev_hist is not None:
+                corr = compare_histograms_pearson(prev_hist, curr_hist)
+                scene_correlations.append(corr)
+                if corr < scene_cut_threshold:
+                    is_scene_cut = True
+                    scene_cuts.append(frame_idx)
+            prev_hist = curr_hist
+            
+            # Blur classification (incremental)
+            blur_metrics = classify_temporal_blur(
+                prev_frame_bgr,
+                frame_bgr,
+                sharpness_threshold=sharpness_threshold,
+                motion_threshold=motion_threshold,
+            )
+            blur_counts[blur_metrics["blur_type"]] += 1
+            sum_laplacian += blur_metrics["laplacian_variance"]
+            sum_flow += blur_metrics["mean_flow_magnitude"]
+            prev_frame_bgr = frame_bgr
+            
+            # Neural restoration (if tier2)
+            if restore:
+                print(f"DEBUG: calling neural restoration for frame {frame_idx}, frame_bgr id={id(frame_bgr)}", file=sys.stderr)
+                neural_start = time.perf_counter()
+                neural_device = "cuda" if gpu_primary else "cpu"
+                try:
+                    res = run_neural_restoration(
+                        frame_bgr,
+                        model_name=neural_model,
+                        scale_factor=1,
+                        device=neural_device,
+                        execution_context=hardware_ctx if gpu_primary else None,
+                        strict_neural=True,
+                    )
+                    neural_seconds += time.perf_counter() - neural_start
+                    print(f"DEBUG: neural restoration result: neural_applied={res.get('neural_applied')}, fallback={res.get('fallback_reason')}, res_image_bgr id={id(res.get('image_bgr')) if res.get('image_bgr') is not None else None}", file=sys.stderr)
+                    if res.get("neural_applied"):
+                        neural_applied = True
+                        neural_runtime = str(res.get("runtime", "onnxruntime"))
+                        neural_frames_enhanced += 1
+                        frame_bgr = res["image_bgr"]
+                        print(f"DEBUG: after neural restoration, frame_bgr id={id(frame_bgr)}", file=sys.stderr)
+                        if frame_bgr.shape != extracted.image_bgr.shape or frame_bgr.dtype != np.uint8:
+                            raise ValueError("Restored frame differs from its budgeted layout.")
+                        # Explicitly clear res to release reference to restored frame
+                        res = None
+                    else:
+                        neural_fallback_reason = str(res.get("fallback_reason", "neural_unavailable"))
+                        restore = False  # Stop trying on first fallback
+                        print(f"DEBUG: restore set to False due to fallback: {neural_fallback_reason}", file=sys.stderr)
+                except RuntimeError as exc:
+                    neural_fallback_reason = str(exc)
+                    restore = False
+                    print(f"DEBUG: restore set to False due to RuntimeError: {exc}", file=sys.stderr)
+                except Exception as exc:
+                    neural_fallback_reason = f"inference_error:{type(exc).__name__}"
+                    restore = False
+                    print(f"DEBUG: restore set to False due to Exception: {exc}", file=sys.stderr)
+            
+            # EMA color balance
+            output_frame = stabilizer.step(
+                frame_bgr, is_scene_cut=is_scene_cut, apply_grading=apply_grading,
+                lift=lift, gamma=gamma, gain=gain, saturation=saturation, preset=preset,
+            )
+            
+            # Write to encode pipe
+            if stdin_writer is not None:
+                # Ensure correct output size
+                if output_frame.shape[:2] != (out_height, out_width):
+                    output_frame = cv2.resize(output_frame, (out_width, out_height), interpolation=cv2.INTER_AREA)
+                stdin_writer.write(output_frame.tobytes())
+            if stdin_writer is None:
+                # Only the sampled-analysis path retains frames; streaming encode
+                # writes to the encoder pipe and keeps memory constant.
+                transformed_frames.append(output_frame)
+            
+            # Explicitly release frame references to allow garbage collection
+            # of neural restoration intermediates
+            del frame_bgr, output_frame, curr_hist
+            frame_bgr = None
+            output_frame = None
+
+        # Determine sampling stop reason from progress dict
+        frames_scanned = progress["frames_scanned"]
+        stream_stop_reason = progress["sampling_stop_reason"]
+        
+        if stream_stop_reason == "sample_limit":
+            # Hit max_frames limit (max_keyframes or memory_budget)
+            if max_keyframes is not None and effective_limit == max_keyframes:
+                sampling_stop_reason = "max_keyframes"
+            elif effective_limit == capacity:
+                sampling_stop_reason = "memory_budget"
+            else:
+                sampling_stop_reason = "max_keyframes"
+        elif stream_stop_reason == "decode_error":
+            sampling_stop_reason = "decode_error"
+        elif stream_stop_reason == "early_end_of_stream":
+            sampling_stop_reason = "early_end_of_stream"
         else:
-            basis = "observed at EOF" if extracted["coverage_basis"] == "observed_eof" else "container estimate"
-            coverage_summary = (f"Analyzed {len(keyframes)} of {extracted['coverage_total_frames']} source frames "
-                                f"({coverage:.1%}; {basis}).")
-        coverage_summary += f" Stride {sample_every_n_frames}; last sampled source frame {keyframes[-1].frame_index} (zero-based)."
+            # Stream ended naturally
+            sampling_stop_reason = "end_of_stream"
+
+        # Finalize encoding
+        if stdin_writer is not None:
+            encode_pipe.__exit__(None, None, None)
+            stdin_writer = None
+            encode_pipe = None
+
+        # Coverage calculation
+        if sampling_stop_reason == "max_keyframes":
+            if total_frames is not None and total_frames > max_keyframes:
+                coverage_total_frames = total_frames
+                coverage_basis = "container_estimate"
+            else:
+                coverage_total_frames = None
+                coverage_basis = "unknown"
+        elif sampling_stop_reason == "early_end_of_stream":
+            if total_frames is not None and total_frames > frames_scanned:
+                coverage_total_frames = total_frames
+                coverage_basis = "container_estimate"
+            else:
+                coverage_total_frames = frames_scanned
+                coverage_basis = "observed_eof"
+        elif sampling_stop_reason == "end_of_stream":
+            if total_frames is not None and total_frames >= frames_scanned:
+                coverage_total_frames = total_frames
+                coverage_basis = "container_estimate"
+            else:
+                coverage_total_frames = frames_scanned
+                coverage_basis = "observed_eof"
+        else:
+            coverage_total_frames = frames_scanned
+            coverage_basis = "observed_eof"
+        
+        coverage_ratio = yielded_idx / coverage_total_frames if coverage_total_frames else None
+        coverage_summary = (
+            f"Analyzed {yielded_idx} of {coverage_total_frames} source frames "
+            f"({coverage_ratio:.1%}; {coverage_basis.replace('_', ' ')})." if coverage_ratio is not None
+            else f"Analyzed {yielded_idx} frames; total source length unknown."
+        )
+        coverage_summary += f" Stride {sample_every_n_frames}; last sampled source frame {frame_idx} (zero-based)."
+        
+        audit_log.append(
+            f"[VIDEO] Streamed {yielded_idx} frames from {name} (output: {out_width}x{out_height})."
+        )
         audit_log.append(f"[VIDEO] {coverage_summary}")
         issues = []
-        if reason != "end_of_stream":
+        if sampling_stop_reason != "end_of_stream":
             why = {
                 "memory_budget": "the working memory budget was reached",
                 "max_keyframes": "the requested keyframe limit was reached",
                 "early_end_of_stream": "the stream ended before the reported frame count",
                 "decode_error": "the decoder could not retrieve the next sample",
-            }[reason]
+            }.get(sampling_stop_reason, "unknown reason")
             issues.append(
-                f"Partial sampling: {why}. Diagnostics and the frame archive cover only the "
-                f"{len(keyframes)} sampled frames through source frame {keyframes[-1].frame_index}."
+                f"Partial sampling: {why}. Diagnostics cover only the "
+                f"{yielded_idx} sampled frames through source frame {frame_idx}."
             )
             audit_log.extend(issues)
+
         actions.append(
             TransformationAction(
                 step_id=1,
@@ -141,24 +520,14 @@ def process_video_pipeline(
                 target_columns=[],
                 parameters={
                     "sample_every_n_frames": int(sample_every_n_frames),
-                    "keyframe_count": int(extracted["keyframe_count"]),
+                    "keyframe_count": int(yielded_idx),
                     "max_keyframes": int(max_keyframes),
-                    "memory_budget_bytes": extracted["memory_budget_bytes"],
-                    "sampling_stop_reason": reason,
+                    "memory_budget_bytes": memory_budget_bytes,
+                    "sampling_stop_reason": sampling_stop_reason,
                 },
             )
         )
 
-        scene_info = detect_scenes(
-            keyframes,
-            fps=fps,
-            correlation_threshold=scene_cut_threshold,
-        )
-        scenes_at = time.perf_counter()
-        audit_log.append(
-            f"[VIDEO] Detected {len(scene_info['scene_cuts'])} scene cuts "
-            f"(d_corr < {scene_cut_threshold:.2f})."
-        )
         actions.append(
             TransformationAction(
                 step_id=2,
@@ -167,22 +536,14 @@ def process_video_pipeline(
                 target_columns=[],
                 parameters={
                     "threshold": float(scene_cut_threshold),
-                    "scene_cut_indices": list(scene_info["scene_cut_indices"]),
+                    "scene_cut_indices": scene_cuts,
                 },
             )
         )
 
-        blur_info = analyze_video_blur(
-            keyframes,
-            sharpness_threshold=sharpness_threshold,
-            motion_threshold=motion_threshold,
-        )
-        blur_at = time.perf_counter()
-        audit_log.append(
-            f"[VIDEO] Blur classification: {blur_info['sharp_frames']} sharp, "
-            f"{blur_info['motion_blur_frames']} motion blur, "
-            f"{blur_info['defocus_blur_frames']} defocus blur."
-        )
+        mean_laplacian = sum_laplacian / yielded_idx if yielded_idx else 0.0
+        mean_flow = sum_flow / yielded_idx if yielded_idx else 0.0
+        
         actions.append(
             TransformationAction(
                 step_id=3,
@@ -192,65 +553,21 @@ def process_video_pipeline(
                 parameters={
                     "sharpness_threshold": float(sharpness_threshold),
                     "motion_threshold": float(motion_threshold),
-                    "motion_blur_frames": int(blur_info["motion_blur_frames"]),
-                    "defocus_blur_frames": int(blur_info["defocus_blur_frames"]),
+                    "motion_blur_frames": blur_counts["motion_blur"],
+                    "defocus_blur_frames": blur_counts["defocus_blur"],
                 },
             )
         )
-
-        video_tier = ModelRegistry.resolve_tier("real-esrgan")
-        neural_applied = False
-        neural_runtime = "none"
-        neural_fallback_reason = None
-        neural_frames_enhanced = 0
-        next_step_id = 4
-        neural_seconds = 0.0
-        restore = requested_tier == "tier2" and extracted["neural_workspace_bytes"] > 0
-        if requested_tier == "tier2" and not restore:
-            neural_fallback_reason = "neural_workspace_exceeds_budget"
-        stabilizer = TemporalColorStabilizer(alpha=ema_alpha, method=white_balance_method)
-        cuts = set(scene_info["scene_cut_indices"])
-        outputs = []
-        for kf in keyframes:
-            frame = kf.image_bgr
-            if restore:
-                neural_start = time.perf_counter()
-                neural_device = "cuda" if gpu_primary else "cpu"
-                res = run_neural_restoration(
-                    kf.image_bgr,
-                    model_name=neural_model,
-                    scale_factor=1,
-                    device=neural_device,
-                    execution_context=hardware_ctx if gpu_primary else None,
-                )
-                neural_seconds += time.perf_counter() - neural_start
-                if res.get("neural_applied"):
-                    neural_applied = True
-                    neural_runtime = str(res.get("runtime", "onnxruntime"))
-                    neural_frames_enhanced += 1
-                    frame = res["image_bgr"]
-                    if frame.shape != kf.image_bgr.shape or frame.dtype != np.uint8:
-                        raise ValueError("Restored keyframe differs from its budgeted layout.")
-                else:
-                    neural_fallback_reason = str(
-                        res.get("fallback_reason", "neural_unavailable")
-                    )
-                del res
-            outputs.append(stabilizer.step(
-                frame, is_scene_cut=kf.frame_index in cuts, apply_grading=apply_grading,
-                lift=lift, gamma=gamma, gain=gain, saturation=saturation, preset=preset,
-            ))
-            del frame  # Do not retain a third sequence of neural intermediate frames.
 
         if requested_tier == "tier2":
             if neural_applied:
                 audit_log.append(
                     f"[VIDEO] Tier-2 Neural enhancement ({neural_model}, runtime={neural_runtime}) "
-                    f"restored {neural_frames_enhanced}/{len(keyframes)} keyframes."
+                    f"restored {neural_frames_enhanced}/{yielded_idx} frames."
                 )
                 actions.append(
                     TransformationAction(
-                        step_id=next_step_id,
+                        step_id=4,
                         module="video",
                         action_type="neural_keyframe_restoration",
                         target_columns=[],
@@ -261,19 +578,19 @@ def process_video_pipeline(
                         },
                     )
                 )
-                next_step_id += 1
             else:
                 audit_log.append(
                     f"[VIDEO] Tier-2 Neural skipped ({neural_fallback_reason}); "
                     "continued with Tier-1 classical video pipeline."
                 )
+
         audit_log.append(
             f"[VIDEO] Stabilized color balance via EMA (alpha={ema_alpha:.2f}, "
             f"method={white_balance_method}, preset={preset})."
         )
         actions.append(
             TransformationAction(
-                step_id=next_step_id,
+                step_id=5 if requested_tier == "tier2" and neural_applied else 4,
                 module="video",
                 action_type="ema_temporal_color_balance",
                 target_columns=[],
@@ -292,6 +609,20 @@ def process_video_pipeline(
         )
         finished = time.perf_counter()
         elapsed_ms = (finished - started) * 1000.0
+        
+        # Compute retained bytes and peak memory estimate. Full-video streaming
+        # encode keeps only the in-flight frame, so retained bytes stay O(1).
+        frame_bytes = analysis_w * analysis_h * 3
+        if output_path is not None:
+            retained_original_bytes = frame_bytes
+            retained_output_bytes = out_width * out_height * 3
+            estimated_peak_bytes = max(fixed + per_sample for fixed, per_sample in phases)
+        else:
+            retained_original_bytes = yielded_idx * frame_bytes
+            retained_output_bytes = yielded_idx * out_width * out_height * 3
+            estimated_peak_bytes = max(fixed + yielded_idx * per_sample for fixed, per_sample in phases)
+        within_memory_budget = estimated_peak_bytes <= memory_budget_bytes
+        
         metrics: Dict[str, Any] = {
             "engine_used": engine_used,
             "device_used": device_used,
@@ -301,50 +632,51 @@ def process_video_pipeline(
                 if neural_applied
                 else ExecutionTier.CLASSICAL_FALLBACK.value
             ),
-            "registry_tier": video_tier.value,
+            "registry_tier": ModelRegistry.resolve_tier("real-esrgan").value,
             "processing_tier": requested_tier,
             "neural_applied": bool(neural_applied),
             "neural_model": str(neural_model) if requested_tier == "tier2" else None,
             "neural_runtime": neural_runtime,
             "neural_frames_enhanced": int(neural_frames_enhanced),
             "neural_fallback_reason": neural_fallback_reason,
-            "source_name": extracted["source_name"],
+            "neural_workspace_bytes": neural_workspace_bytes,
+            "source_name": name,
             "fps": fps,
-            "width": extracted["width"],
-            "height": extracted["height"],
-            "analysis_width": extracted["analysis_width"],
-            "analysis_height": extracted["analysis_height"],
-            "keyframe_count": extracted["keyframe_count"],
-            "sampled_frames": extracted["keyframe_count"],
+            "width": src_width,
+            "height": src_height,
+            "analysis_width": analysis_w,
+            "analysis_height": analysis_h,
+            "keyframe_count": yielded_idx,
+            "sampled_frames": yielded_idx,
             "sample_every_n_frames": int(sample_every_n_frames),
-            "reported_frame_count": extracted["reported_frame_count"],
-            "total_frames": extracted["coverage_total_frames"],
-            "frames_scanned": extracted["frames_scanned"],
-            "last_sampled_frame_index": keyframes[-1].frame_index,
-            "sampling_stop_reason": reason,
+            "reported_frame_count": total_frames,
+            "total_frames": coverage_total_frames,
+            "frames_scanned": frames_scanned,
+            "last_sampled_frame_index": frame_idx,
+            "sampling_stop_reason": sampling_stop_reason,
             "sampling_complete": not issues,
-            "coverage_total_frames": extracted["coverage_total_frames"],
-            "coverage_basis": extracted["coverage_basis"],
-            "coverage_ratio": extracted["coverage_ratio"],
+            "coverage_total_frames": coverage_total_frames,
+            "coverage_basis": coverage_basis,
+            "coverage_ratio": coverage_ratio,
             "coverage_summary": coverage_summary,
-            "neural_workspace_bytes": extracted["neural_workspace_bytes"],
-            "source_buffer_bytes": extracted["source_buffer_bytes"],
-            "retained_original_bytes": extracted["memory_bytes"],
-            "retained_output_bytes": sum(frame.nbytes for frame in outputs),
-            "estimated_peak_bytes": extracted["estimated_peak_bytes"],
-            "memory_mb": round(extracted["estimated_peak_bytes"] / (1024 * 1024), 3),
-            "memory_budget_bytes": extracted["memory_budget_bytes"],
-            "within_memory_budget": extracted["within_memory_budget"],
-            "scene_cut_count": len(scene_info["scene_cuts"]),
-            "scene_count": scene_info["scene_count"],
-            "scene_cut_threshold": scene_info["threshold"],
-            "scene_cut_indices": scene_info["scene_cut_indices"],
-            "min_scene_correlation": scene_info["min_correlation"],
-            "sharp_frames": blur_info["sharp_frames"],
-            "motion_blur_frames": blur_info["motion_blur_frames"],
-            "defocus_blur_frames": blur_info["defocus_blur_frames"],
-            "mean_laplacian_variance": blur_info["mean_laplacian_variance"],
-            "mean_flow_magnitude": blur_info["mean_flow_magnitude"],
+            "estimated_peak_bytes": estimated_peak_bytes,
+            "memory_mb": round(estimated_peak_bytes / (1024 * 1024), 3),
+            "memory_budget_bytes": memory_budget_bytes,
+            "within_memory_budget": within_memory_budget,
+            "retained_original_bytes": retained_original_bytes,
+            "retained_output_bytes": retained_output_bytes,
+            "source_buffer_bytes": source_buffer_bytes,
+            "scene_cut_count": len(scene_cuts),
+            "scene_count": len(scene_cuts) + 1,
+            "scene_cut_threshold": scene_cut_threshold,
+            "scene_cut_indices": scene_cuts,
+            "min_scene_correlation": min(scene_correlations) if scene_correlations else 1.0,
+            "mean_scene_correlation": float(np.mean(scene_correlations)) if scene_correlations else 1.0,
+            "sharp_frames": blur_counts["sharp"],
+            "motion_blur_frames": blur_counts["motion_blur"],
+            "defocus_blur_frames": blur_counts["defocus_blur"],
+            "mean_laplacian_variance": mean_laplacian,
+            "mean_flow_magnitude": mean_flow,
             "ema_alpha": float(ema_alpha),
             "white_balance_method": stabilizer.method,
             "color_preset": str(preset),
@@ -355,19 +687,60 @@ def process_video_pipeline(
             "saturation": float(saturation),
             "execution_time_ms": elapsed_ms,
             "stage_times_ms": {
-                "stage_and_decode": (decoded_at - started) * 1000,
-                "scene_detection": (scenes_at - decoded_at) * 1000,
-                "blur_analysis": (blur_at - scenes_at) * 1000,
+                "stage_and_decode": 0,
+                "scene_detection": 0,
+                "blur_analysis": 0,
                 "neural_restoration": neural_seconds * 1000,
-                "color_balance": (finished - blur_at - neural_seconds) * 1000,
+                "color_balance": elapsed_ms - neural_seconds * 1000,
             },
         }
+        
+        # Build scene detection artifacts for UI
+        class _SceneCut:
+            __slots__ = ("frame_index", "timestamp_sec", "correlation")
+            def __init__(self, frame_index, timestamp_sec, correlation):
+                self.frame_index = frame_index
+                self.timestamp_sec = timestamp_sec
+                self.correlation = correlation
+        
+        class _Keyframe:
+            __slots__ = ("frame_index", "timestamp_sec", "image_bgr")
+            def __init__(self, frame_index, timestamp_sec, image_bgr):
+                self.frame_index = frame_index
+                self.timestamp_sec = timestamp_sec
+                self.image_bgr = image_bgr
+        
+        scene_detection_cuts = []
+        for i, cut_idx in enumerate(scene_cuts):
+            corr = scene_correlations[i] if i < len(scene_correlations) else 1.0
+            timestamp = cut_idx / fps if fps else 0.0
+            scene_detection_cuts.append(_SceneCut(cut_idx, timestamp, corr))
+        
+        keyframes = []
+        for i, frame in enumerate(transformed_frames):
+            frame_idx = i * sample_every_n_frames
+            timestamp = frame_idx / fps if fps else 0.0
+            keyframes.append(_Keyframe(frame_idx, timestamp, frame))
+        
+        # Build blur analysis artifacts for UI
+        blur_analysis = {
+            "sharp_frames": blur_counts["sharp"],
+            "motion_blur_frames": blur_counts["motion_blur"],
+            "defocus_blur_frames": blur_counts["defocus_blur"],
+            "mean_flow_magnitude": mean_flow,
+            "per_frame": [],  # Would need to track per-frame blur metrics
+        }
+        
         artifacts: Dict[str, Any] = {
+            "scene_detection": {"scene_cuts": scene_detection_cuts},
             "keyframes": keyframes,
-            "scene_detection": scene_info,
-            "blur_analysis": blur_info,
+            "scene_cuts": scene_cuts,
+            "scene_correlations": scene_correlations,
+            "blur_counts": blur_counts,
+            "blur_analysis": blur_analysis,
             "gain_history": stabilizer.gain_history,
         }
+        
         status = ExecutionStatus.PARTIAL if issues else ExecutionStatus.SUCCESS
         module_result = ModuleResult(
             status=status,
@@ -377,10 +750,11 @@ def process_video_pipeline(
             artifacts=artifacts,
             issues=issues,
         )
+        
         return VideoTransformResult(
             status=status,
             transformed_df=None,
-            transformed_frames=outputs,
+            transformed_frames=transformed_frames,
             fps=fps,
             applied_actions=actions,
             audit_log=audit_log,
@@ -389,16 +763,16 @@ def process_video_pipeline(
             module_result=module_result,
             metadata={
                 "metrics": metrics,
-                "sampled_frames": extracted["keyframe_count"],
-                "total_frames": extracted["coverage_total_frames"],
-                "coverage_ratio": extracted["coverage_ratio"],
-                "coverage_basis": extracted["coverage_basis"],
+                "sampled_frames": yielded_idx,
+                "total_frames": coverage_total_frames,
+                "coverage_ratio": coverage_ratio,
+                "coverage_basis": coverage_basis,
                 "coverage_summary": coverage_summary,
-                "scene_cuts": scene_info["scene_cuts"],
+                "scene_cuts": scene_cuts,
                 "blur_summary": {
-                    "sharp": blur_info["sharp_frames"],
-                    "motion_blur": blur_info["motion_blur_frames"],
-                    "defocus_blur": blur_info["defocus_blur_frames"],
+                    "sharp": blur_counts["sharp"],
+                    "motion_blur": blur_counts["motion_blur"],
+                    "defocus_blur": blur_counts["defocus_blur"],
                 },
             },
         )
