@@ -91,8 +91,8 @@ AutoData-Hub
 | **Tabular Hygiene Core** | `modules/tabular/`, `modules/health_audit/`, `modules/privacy/`, `modules/imputation/`, `modules/anomaly/` | Implemented & Verified | Immutable version lineage (`v0_raw` → `v3_anomaly`), CleanML $Q$-Score, PII-first Luhn detection, MICE/KNN/CV-RMSE, rank-calibrated `V ≥ 2/3` IF/LOF/OC-SVM (`N < 100` univariate IQR fallback) |
 | **AST Script Synthesizer** | `modules/tabular/synthesizer.py`, `modules/script_gen/exporter.py` | Implemented & Verified | Multi-format AST-sandboxed `pipeline.py` replay (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.parquet`, `.feather`, `.json`, `.jsonl`), explicit action handling, ReportLab `audit_report.pdf` |
 | **Vision Core** | `modules/image/`, `ui/tabs_image/` | Implemented & Verified | Classical OpenCV + ONNX Runtime (`NAFNet`, `Restormer`, `Real-ESRGAN`, `SwinIR`, `RealPLKSR`, `DarkIR`) + ASC CDL Color Engine (`ImagePipelineBuffer`, locked pure-Python LRU cache) |
-| **Voice Core** | `modules/voice/`, `ui/tabs_voice/` | Requires provisioned weights | Files and buffered microphone recordings share one 48 kHz ClearVoice worker, transparent mastering and before/after telemetry. Missing weights or inference failures produce no enhanced deliverable. |
-| **Video Temporal Core** | `modules/video/`, `ui/tabs_video/` | Implemented & Verified | Memory-bounded `cv2.VideoCapture` decoding (`224 MiB` ceiling), `sampled_frames / total_frames` partial coverage telemetry, 3D HSV scene cuts, Farneback flow blur, single-pass EMA ($\alpha=0.15$) |
+| **Voice Core** | `modules/voice/`, `ui/tabs_voice/` | Requires provisioned weights | Files and buffered microphone recordings share one **MossFormer2_SE_48K** voice engine at 48 kHz, transparent mastering and before/after telemetry. Missing weights or inference failures produce no enhanced deliverable. |
+| **Video Temporal Core** | `modules/video/`, `ui/tabs_video/` | Implemented & Verified | **O(1) streaming pipeline**: memory-bounded `cv2.VideoCapture` decoding (`224 MiB` ceiling), `sampled_frames / total_frames` partial coverage telemetry, 3D HSV scene cuts, Farneback flow blur, single-pass EMA ($\alpha=0.15$) |
 | **FastAPI Auth & React UI** | `backend/`, `frontend/` | Implemented & Verified | Bearer/`X-API-Key` auth, `tenant_id` isolation, startup job recovery, and Vitest + React Testing Library frontend suite + Vite production build |
 
 ---
@@ -152,7 +152,7 @@ def run_pytorch_vision_forward(model_or_fn, *args, execution_context=None, **kwa
 - **Hardware**: CUDA is used when available; otherwise the same model runs on CPU. Smaller windows on 4 GiB GPUs are a memory target, not a verified whole-process VRAM or latency guarantee. The worker reports the device and PyTorch allocator peaks for a completed run.
 
 ### D. Video Temporal Core (`modules/video/`, `ui/tabs_video/`)
-- **Streamed Keyframe Extraction (`keyframe_extractor.py`)**: Sequential `cv2.VideoCapture` decoding with a per-job working-memory budget (`MAX_MEMORY_BUDGET_BYTES`). Native codec allocations, the Python runtime, and concurrent sessions are not an OS-enforced process memory limit.
+- **O(1) Streaming Keyframe Extraction (`keyframe_extractor.py`)**: Sequential `cv2.VideoCapture` decoding with a per-job working-memory budget (`MAX_MEMORY_BUDGET_BYTES`). Native codec allocations, the Python runtime, and concurrent sessions are not an OS-enforced process memory limit.
 - **Diagnostic coverage:** The UI and JSON manifest distinguish frames analyzed from frames scanned. A strided scan can reach EOF without analyzing every frame. On an early stop, the denominator is labeled as a container estimate or left unknown. The PNG archive covers only sampled frames; the separately published MP4 covers the full movie. Tier-2 processes one intermediate at a time and falls back to classical processing if its estimated host raster workspace cannot fit. Published files too large for the remaining playback or download budget remain on disk.
 - **Scene Cut Detection (`scene_detector.py`)**: L1-normalized 3D HSV color histograms compared via Pearson correlation; flags scene transitions at $d_{\text{corr}}(H_t, H_{t-1}) < 0.65$.
 - **Motion vs. Defocus Blur (`temporal_blur.py`)**: Dual-metric classifier combining Laplacian variance $\text{Var}(\nabla^2 I)$ and dense Farneback optical flow magnitude $M_{\text{flow}}$ to distinguish `motion_blur` (low sharpness + high flow) from `defocus_blur` (low sharpness + low flow) and `sharp` frames.
@@ -250,7 +250,27 @@ Use the chosen environment's Python for the commands below (or activate it first
 
    To choose another root, set `AUTODATA_VOICE_MODEL_DIR` in the environment of both setup and the app, or use `python -m utils.setup_voice_models --model-dir /path/to/voice-root` for setup/check. The root must **contain** `checkpoints/`; it is not the `.pt` path. Without an override, the offline check also recognizes the same verified layout under `~/.cache/autodata_hub/voice/`. `--check` exits nonzero for missing, incomplete or corrupt assets and does not require CUDA or ClearVoice to be installed. A valid checkpoint is not proof of inference.
 
-   `python -m utils.setup_models --voice` uses the same provisioner. `--all` also provisions the default vision models; `--voice --check` checks just voice. No other stored weights are removed.
+   `python -m utils.setup_models --voice` uses the same provisioner. `--all` also provisions the default vision models;     `--voice --check` checks just voice. No other stored weights are removed.
+
+### Hardware Launch Profiles (PowerShell)
+
+Launch the Streamlit workbench from your provisioned environment. On Windows PowerShell, always invoke the environment's interpreter directly:
+
+```powershell
+.\.venv-gpu\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+```
+
+#### RTX 3060 12GB (CUDA GPU)
+Use the launch command above. GPU-first vision/video providers and Tier-2 neural keyframe restoration are enabled automatically when weights are present. For Tier-2 neural workspace headroom, set `VIDEO_MEMORY_BUDGET_MIB=2048` and `VIDEO_CUDA_MEMORY_BUDGET_MIB=1024` in `.env`; otherwise the pipeline stays memory-bounded via classical O(1) streaming.
+
+#### RTX 2050 4GB (CUDA GPU)
+Use the same launch command above; GPU-first providers are still enabled automatically. Because VRAM is limited, reduce `VIDEO_MEMORY_BUDGET_MIB` (the auto-tuner clamps to ~768–1024 MiB) and use a higher Frame Stride to stay within the video sampling budget. Tier-2 neural video may fall back to classical processing if its estimated neural workspace exceeds budget.
+
+#### Low-End / Fallback Demo Mode (CPU only)
+```powershell
+$env:PREFER_GPU="false"; .\.venv-gpu\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501
+```
+Forces CPU execution for vision/video/voice. Torch and ONNX fall back to CPU providers and no CUDA context is initialized. Video remains memory-bounded O(1) streaming, and voice enhancement runs the **MossFormer2_SE_48K** engine on CPU. Use this profile on demo machines without an NVIDIA GPU.
 
 ## 5. Hardware-Aware `.env` Auto-Tuning for Video Budgets
 
