@@ -495,8 +495,36 @@ def test_explicit_high_budget_enables_neural(clip, monkeypatch):
 
     monkeypatch.setattr(neural_restoration, "get_neural_model_status", model_status)
     monkeypatch.setattr(neural_restoration, "run_neural_restoration", restore)
+    monkeypatch.setattr(
+        neural_restoration, "check_neural_weights", lambda *a, **k: True, raising=False
+    )
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.get_neural_model_status", model_status, raising=False
+    )
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.run_neural_restoration", restore, raising=False
+    )
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.check_neural_weights",
+        lambda *a, **k: True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.get_cached_hardware_context",
+        lambda: _fake_hardware_ctx(False),
+    )
+    for env_var in (
+        "VIDEO_MEMORY_BUDGET_MIB",
+        "VIDEO_MAX_UPLOAD_MIB",
+        "VIDEO_MAX_KEYFRAMES",
+        "VIDEO_CUDA_MEMORY_BUDGET_MIB",
+        "AUTODATA_IMAGE_MODEL_DIR",
+        "AUTODATA_ORT_PRELOAD_DLLS",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setenv("PREFER_GPU", "false")
     result = process_video_pipeline(clip, processing_tier="tier2",
                                       memory_budget_bytes=512 * 2**20, sample_every_n_frames=4)
     m = result.module_result.metrics
-    assert m["neural_applied"]
-    assert m["neural_fallback_reason"] is None
+    assert m["neural_applied"], f"fallback={m.get('neural_fallback_reason')}"
+    assert m["neural_fallback_reason"] is None, f"fallback={m.get('neural_fallback_reason')}"

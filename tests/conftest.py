@@ -83,12 +83,40 @@ def client(setup_test_database, monkeypatch):
         yield test_client
 
 
+_session_exitstatus = 0
+_pytest_session = None
+
+
 def pytest_sessionfinish(session, exitstatus):
-    """Flush streams, collect garbage, and hard-exit on Linux to avoid the
-    torch + onnxruntime + av/cv2 C++ static-destructor segfault (exit 139)
-    during interpreter shutdown after pytest reporting is done."""
+    """Record the exit status; the hard exit is deferred to
+    ``pytest_unconfigure`` so the terminal summary (printed by
+    TerminalReporter's ``pytest_sessionfinish`` wrapper after other
+    ``pytest_sessionfinish`` impls return) is not lost."""
+    global _session_exitstatus, _pytest_session
+    _pytest_session = session
+    _session_exitstatus = int(exitstatus)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    """Hard-exit on Linux to avoid the onnxruntime / torch / av C++
+    static-destructor segfault (exit 139) during interpreter shutdown.
+
+    ``trylast=True`` runs after every other ``pytest_unconfigure`` impl and
+    after pytest has printed its terminal summary, so flushing the streams
+    and calling ``os._exit`` here preserves both the report and the exit code.
+    """
     if sys.platform.startswith("linux"):
-        sys.stdout.flush()
-        sys.stderr.flush()
+        exitstatus = _session_exitstatus
+        if _pytest_session is not None:
+            try:
+                exitstatus = int(_pytest_session.exitstatus)
+            except Exception:
+                pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
         gc.collect()
-        os._exit(exitstatus)
+        os._exit(int(exitstatus))
