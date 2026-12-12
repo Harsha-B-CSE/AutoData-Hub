@@ -471,7 +471,30 @@ def test_explicit_low_budget_triggers_neural_workspace_exceeds_budget(clip):
     assert m["estimated_peak_bytes"] <= m["memory_budget_bytes"] == 4 * 2**20
 
 
-def test_explicit_high_budget_enables_neural(clip):
+def test_explicit_high_budget_enables_neural(clip, monkeypatch):
+    from modules.image import neural_restoration
+
+    def model_status(model_name, *, execution_context=None):
+        return {
+            "model_name": model_name,
+            "weights_available": True,
+            "integrity_valid": True,
+            "runtime_available": True,
+            "ready": True,
+            "providers": ["CPUExecutionProvider"],
+            "device": "cpu",
+            "device_name": "CPU Host",
+            "execution_provider": "CPUExecutionProvider",
+            "task": "denoise_deblur",
+            "native_scale": 1,
+        }
+
+    def restore(frame, **_):
+        output = frame.copy()
+        return {"neural_applied": True, "image_bgr": output, "runtime": "test"}
+
+    monkeypatch.setattr(neural_restoration, "get_neural_model_status", model_status)
+    monkeypatch.setattr(neural_restoration, "run_neural_restoration", restore)
     result = process_video_pipeline(clip, processing_tier="tier2",
                                       memory_budget_bytes=512 * 2**20, sample_every_n_frames=4)
     m = result.module_result.metrics

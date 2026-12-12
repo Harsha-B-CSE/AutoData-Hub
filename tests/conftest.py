@@ -1,5 +1,9 @@
 """Shared FastAPI and database fixtures for API integration tests."""
 
+import gc
+import os
+import sys
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -77,3 +81,14 @@ def client(setup_test_database, monkeypatch):
     monkeypatch.setenv("AUTODATA_DEFAULT_TENANT", "default")
     with TestClient(app, headers={"Authorization": f"Bearer {token}"}) as test_client:
         yield test_client
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Flush streams, collect garbage, and hard-exit on Linux to avoid the
+    torch + onnxruntime + av/cv2 C++ static-destructor segfault (exit 139)
+    during interpreter shutdown after pytest reporting is done."""
+    if sys.platform.startswith("linux"):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        gc.collect()
+        os._exit(exitstatus)
