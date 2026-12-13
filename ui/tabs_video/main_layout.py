@@ -11,7 +11,7 @@ from core.model_registry import ExecutionTier, ModelRegistry
 from core.schema_inference import ExecutionStatus
 from modules.image.color_engine import COLOR_GRADING_PRESETS
 from modules.image.neural_restoration import MODEL_REGISTRY
-from modules.video.artifacts import publish_video_artifacts
+from modules.video.artifacts import publish_video_artifacts, write_keyframe_thumbnails
 from modules.video.color_engine_video import TemporalColorStabilizer
 from modules.video.keyframe_extractor import (
     StagedVideoUpload, get_video_max_keyframes, open_video_source, stream_video_frames
@@ -133,7 +133,8 @@ def render_video_app(uploaded_file) -> None:
     if changed or run:
         for key in ("video_transform_result", "video_color_inspect_idx", "video_output_path", "video_zip_path",
                     "video_artifact_signatures", "video_export_error",
-                    "video_custom_preview_frame", "video_custom_preview_error"):
+                    "video_custom_preview_frame", "video_custom_preview_error",
+                    "video_keyframe_thumbnails", "video_keyframe_thumbnail_error"):
             state.pop(key, None)
     if run:
         try:
@@ -167,6 +168,18 @@ def render_video_app(uploaded_file) -> None:
                         **max_keyframes_extra,
                     )
                 state["video_transform_result"] = result
+                if result.transformed_frames:
+                    run_id = hashlib.sha256(
+                        f"{source_name}|{upload_id}|{result.execution_time_ms}|"
+                        f"{len(result.transformed_frames)}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    try:
+                        thumbnails = write_keyframe_thumbnails(result, run_id)
+                    except Exception as exc:
+                        state["video_keyframe_thumbnail_error"] = str(exc)
+                    else:
+                        result.metadata["keyframe_thumbnails"] = thumbnails
+                        state["video_keyframe_thumbnails"] = thumbnails
                 if result.status != ExecutionStatus.FAILED:
                     with st.spinner("Encoding the full 1080p MP4 and publishing the frame archive..."):
                         video, archive = publish_video_artifacts(path, result, source_name)

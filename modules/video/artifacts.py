@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import BinaryIO
 import zipfile
 
 import cv2
+import numpy as np
 
 from core.schema_inference import ExecutionStatus
 from modules.video.pipeline_video import VideoTransformResult
@@ -25,6 +27,89 @@ _ARCHIVE_TOO_LARGE = "Frame archive exceeds the remaining working memory budget.
 # Serialize encoders, but let discovery see the previous pair throughout staging.
 _PUBLISH_LOCK = Lock()
 _OUTPUT_LOCK = Lock()
+
+_KEYFRAME_THUMBNAIL_DIR = Path("intermediate") / "video_keyframes"
+_THUMBNAIL_MAX_EDGE = 640
+_THUMBNAIL_JPEG_QUALITY = 85
+
+
+def _safe_run_id(run_id: str) -> str:
+    cleaned = "".join(
+        character if character.isalnum() or character in "-_" else "_"
+        for character in str(run_id)
+    ).strip("_")[:64]
+    return cleaned or hashlib.sha256(str(run_id).encode("utf-8")).hexdigest()[:16]
+
+
+def keyframe_thumbnail_directory(run_id: str) -> Path:
+    """Absolute directory for one run's scrubber thumbnails (not created)."""
+    return storage_root() / _KEYFRAME_THUMBNAIL_DIR / _safe_run_id(run_id)
+
+
+def _thumbnail_frame(frame: np.ndarray, max_edge: int) -> np.ndarray:
+    height, width = frame.shape[:2]
+    longest = max(height, width)
+    if longest <= max_edge:
+        return frame
+    scale = float(max_edge) / float(longest)
+    target = (
+        max(1, min(max_edge, int(round(width * scale)))),
+        max(1, min(max_edge, int(round(height * scale)))),
+    )
+    return cv2.resize(frame, target, interpolation=cv2.INTER_AREA)
+
+
+def write_keyframe_thumbnails(
+    result: VideoTransformResult,
+    run_id: str,
+    *,
+    quality: int = _THUMBNAIL_JPEG_QUALITY,
+    max_edge: int = _THUMBNAIL_MAX_EDGE,
+) -> dict:
+    """Write lightweight JPEG scrubber thumbnails and return their manifest.
+
+    Full-resolution ``result.transformed_frames`` remain untouched for the
+    encoder/archive and public API compatibility.
+    """
+    frames = list(getattr(result, "transformed_frames", ()) or ())
+    directory = keyframe_thumbnail_directory(run_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    files: list[str] = []
+    for index, frame in enumerate(frames):
+        thumbnail = _thumbnail_frame(np.asarray(frame), int(max_edge))
+        name = f"frame_{index:04d}.jpg"
+        wrote = cv2.imwrite(
+            str(directory / name),
+            thumbnail,
+            [cv2.IMWRITE_JPEG_QUALITY, int(quality)],
+        )
+        if not wrote:
+            raise ValueError(f"Could not encode keyframe thumbnail {index}.")
+        files.append(name)
+        del thumbnail
+    return {
+        "run_id": _safe_run_id(run_id),
+        "directory": str(directory),
+        "count": len(files),
+        "files": files,
+        "max_edge": int(max_edge),
+        "quality": int(quality),
+    }
+
+
+def load_keyframe_thumbnail(
+    run_id_or_manifest: str | dict,
+    index: int,
+) -> np.ndarray | None:
+    """Load exactly one scrubber thumbnail by index, or None when absent."""
+    if isinstance(run_id_or_manifest, dict):
+        directory = Path(run_id_or_manifest["directory"])
+    else:
+        directory = keyframe_thumbnail_directory(str(run_id_or_manifest))
+    path = directory / f"frame_{int(index):04d}.jpg"
+    if not path.is_file():
+        return None
+    return cv2.imread(str(path))
 
 
 def _redirected(info: os.stat_result) -> bool:

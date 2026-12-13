@@ -118,6 +118,32 @@ def bgr_to_display(image_bgr: np.ndarray) -> np.ndarray:
     raise ValueError("Unsupported image channel count.")
 
 
+def make_ui_proxy_image(image_bgr: np.ndarray, max_edge: int = 1024) -> np.ndarray:
+    """Return a fast preview copy whose longest edge is at most *max_edge*.
+
+    Aspect ratio is preserved. Images already within the bound are returned
+    unchanged so no pixels are copied during widget reruns.
+    """
+    if not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0:
+        raise ValueError("image_bgr must be a non-empty NumPy array.")
+    if image_bgr.ndim not in (2, 3):
+        raise ValueError("image_bgr must be a grayscale, BGR, or BGRA image.")
+
+    height, width = image_bgr.shape[:2]
+    longest_edge = max(height, width)
+    if max_edge <= 0 or longest_edge <= max_edge:
+        return image_bgr
+
+    scale = float(max_edge) / float(longest_edge)
+    target_width = max(1, min(max_edge, int(round(width * scale))))
+    target_height = max(1, min(max_edge, int(round(height * scale))))
+    return cv2.resize(
+        image_bgr,
+        (target_width, target_height),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 def encode_image(
     image_bgr: np.ndarray,
     output_format: str,

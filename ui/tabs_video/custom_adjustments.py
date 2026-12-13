@@ -23,6 +23,10 @@ PREVIEW_MAX_DIMENSION = 480
 PREVIEW_FRAME_KEY = "video_custom_preview_frame"
 PREVIEW_ERROR_KEY = "video_custom_preview_error"
 
+# Fragment reruns keep slider/preview latency low without touching app.py or the
+# sidebar. Fall back to a plain decorator when the runtime lacks fragments.
+_safe_fragment = getattr(st, "fragment", lambda fn: fn)
+
 CUSTOM_ADJUSTMENT_DEFAULTS: dict[str, Any] = {
     "video_custom_exposure": 0.0,
     "video_custom_contrast": 1.0,
@@ -124,7 +128,12 @@ def _bgr_to_rgb(image_bgr):
     return cv2.cvtColor(image_bgr[:, :, :3], cv2.COLOR_BGR2RGB)
 
 
-def render_custom_adjustments(video_source: Any, *, preset: str = "Custom") -> dict[str, Any]:
+@_safe_fragment
+def _render_custom_adjustments_body(
+    video_source: Any,
+    *,
+    preset: str = "Custom",
+) -> dict[str, Any]:
     """Render the collapsed expander and return the chosen adjustment values."""
     with st.expander("Custom Adjustments", expanded=False):
         st.caption(
@@ -273,3 +282,8 @@ def render_custom_adjustments(video_source: Any, *, preset: str = "Custom") -> d
                 st.caption("Single sampled frame (downscaled for preview); the full run streams every frame at encode resolution.")
 
     return get_custom_adjustments()
+
+
+def render_custom_adjustments(video_source: Any, *, preset: str = "Custom") -> dict[str, Any]:
+    """Render the fragment-isolated Custom Adjustments expander."""
+    return _render_custom_adjustments_body(video_source, preset=preset)

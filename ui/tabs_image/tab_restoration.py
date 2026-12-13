@@ -7,6 +7,7 @@ from html import escape
 import cv2
 import streamlit as st
 
+from core.modality_lifecycle import release_cuda_workspace
 from core.model_registry import ExecutionTier, ModelRegistry
 from modules.image.clahe_contrast import apply_clahe_contrast
 from modules.image.denoiser import (
@@ -20,13 +21,42 @@ from modules.image.neural_restoration import (
     run_neural_restoration,
 )
 from modules.image.pipeline_image import bind_image_buffer
-from ui.tabs_image.common import bgr_to_display
+from ui.tabs_image.common import bgr_to_display, make_ui_proxy_image
 from ui.theme import badge
 from ui.utils_ux import render_tab_guidance_header
 
 
 TIER_CLASSICAL = "⚡ Tier-1: Classical Fast Filters (OpenCV)"
 TIER_NEURAL = "🚀 Tier-2: SOTA Deep Learning Models (ONNX/PyTorch)"
+
+
+def _apply_classical_restoration(image, settings: dict):
+    """Run Tier-1 OpenCV filters for one image at any resolution."""
+    if settings.get("denoise_method") == "Bilateral Filter":
+        processed = apply_bilateral_denoise(
+            image,
+            d=settings["diameter"],
+            sigma_color=settings["sigma_color"],
+            sigma_space=settings["sigma_space"],
+        )
+    elif settings.get("denoise_method") == "Gaussian Blur":
+        processed = apply_gaussian_denoise(
+            image,
+            kernel_size=settings["gaussian_kernel"],
+            sigma=settings["gaussian_sigma"],
+        )
+    else:
+        processed = image.copy()
+    if settings.get("apply_clahe", False):
+        processed = apply_clahe_contrast(
+            processed,
+            clip_limit=settings["clip_limit"],
+            tile_grid_size=(
+                settings["tile_grid_size"],
+                settings["tile_grid_size"],
+            ),
+        )
+    return processed
 
 
 def _format_hardware_status_badge(
@@ -360,30 +390,7 @@ def render_tab_restoration(uploaded_file) -> None:
         try:
             with st.spinner("Running selected image restoration pipeline..."):
                 if tier == TIER_CLASSICAL:
-                    if settings["denoise_method"] == "Bilateral Filter":
-                        processed = apply_bilateral_denoise(
-                            original,
-                            d=settings["diameter"],
-                            sigma_color=settings["sigma_color"],
-                            sigma_space=settings["sigma_space"],
-                        )
-                    elif settings["denoise_method"] == "Gaussian Blur":
-                        processed = apply_gaussian_denoise(
-                            original,
-                            kernel_size=settings["gaussian_kernel"],
-                            sigma=settings["gaussian_sigma"],
-                        )
-                    else:
-                        processed = original.copy()
-                    if settings["apply_clahe"]:
-                        processed = apply_clahe_contrast(
-                            processed,
-                            clip_limit=settings["clip_limit"],
-                            tile_grid_size=(
-                                settings["tile_grid_size"],
-                                settings["tile_grid_size"],
-                            ),
-                        )
+                    processed = _apply_classical_restoration(original, settings)
                     result_metadata = {
                         "status": "success",
                         "runtime": "opencv",
@@ -420,6 +427,7 @@ def render_tab_restoration(uploaded_file) -> None:
                             1.0 - settings["blend_alpha"],
                             0.0,
                         )
+                        del original_for_blend
 
                 metadata = {k: v for k, v in result_metadata.items() if k != "image_bgr"}
                 metadata["restoration_recipe"] = {
@@ -431,6 +439,9 @@ def render_tab_restoration(uploaded_file) -> None:
                 }
                 buffer = buffer.with_restoration(processed, metadata)
                 bind_image_buffer(st.session_state, buffer)
+                del result_metadata
+                del processed
+                release_cuda_workspace()
                 st.session_state.pop("image_restoration_notice", None)
         except MemoryError as exc:
             # Release cached sessions and unused CUDA pools before the next attempt.
@@ -457,9 +468,19 @@ def render_tab_restoration(uploaded_file) -> None:
             f"Latency: {float(metadata.get('latency_ms', 0.0)):.1f} ms"
         )
 
-    processed = buffer.restored_bgr if buffer.restored_bgr is not None else original
+    original_preview = make_ui_proxy_image(original)
+    if tier == TIER_CLASSICAL:
+        processed_preview = _apply_classical_restoration(original_preview, settings)
+        st.caption(
+            "Live preview uses a ≤1024 px proxy. Click **Run Restoration** to "
+            "apply the same recipe at full resolution."
+        )
+    else:
+        processed_preview = make_ui_proxy_image(
+            buffer.restored_bgr if buffer.restored_bgr is not None else original
+        )
     original_col, processed_col = st.columns(2)
     original_col.markdown("**Original Raw**")
-    original_col.image(bgr_to_display(original), width="stretch")
+    original_col.image(bgr_to_display(original_preview), width="stretch")
     processed_col.markdown("**Processed / Enhanced Output**")
-    processed_col.image(bgr_to_display(processed), width="stretch")
+    processed_col.image(bgr_to_display(processed_preview), width="stretch")

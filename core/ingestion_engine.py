@@ -387,6 +387,51 @@ def sanitize_strings_vectorized(
     return clean_df
 
 
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+
+def optimize_dataframe_memory(df: pd.DataFrame) -> pd.DataFrame:
+    """Safely shrink a DataFrame without changing column names or row order.
+
+    ``float64`` columns whose observed values are finite and inside the
+    ``float32`` range are downcast to ``float32``. Low-cardinality ``object``
+    columns (uniqueness ratio below 0.5 and no more than 256 distinct values)
+    become categorical. The input frame is never mutated.
+    """
+    if df is None:
+        return pd.DataFrame()
+    if df.empty:
+        return df.copy()
+
+    optimized = df.copy()
+    total_rows = len(optimized)
+
+    for column in optimized.columns:
+        series = optimized[column]
+        if series.dtype == np.float64:
+            observed = series.to_numpy(dtype=np.float64)
+            observed = observed[~np.isnan(observed)]
+            if (
+                observed.size == 0
+                or (
+                    np.isfinite(observed).all()
+                    and float(np.abs(observed).max()) <= _FLOAT32_MAX
+                )
+            ):
+                optimized[column] = series.astype(np.float32)
+        elif pd.api.types.is_object_dtype(series):
+            distinct = int(series.nunique(dropna=True))
+            if (
+                distinct > 0
+                and distinct <= 256
+                and total_rows > 0
+                and (distinct / total_rows) < 0.5
+            ):
+                optimized[column] = series.astype("category")
+
+    return optimized
+
+
 # Common column name keywords indicating date/time content
 _DATE_NAME_KEYWORDS = re.compile(
     r"(date|time|timestamp|created|updated|joined|dob|birth|start|end|period)",

@@ -15,20 +15,21 @@ if TYPE_CHECKING:
     from modules.voice.pipeline_voice import VoiceTransformResult
 
 
-def render_tab_neural_enhancer(source, loaded: LoadedAudio) -> VoiceTransformResult | None:
-    render_tab_guidance_header(
-        title="Speech Enhancement",
-        objective="Reduce background noise in a completed speech recording.",
-        methodology=(
-            "Run MossFormer2_SE_48K on the clip in mono at 48 kHz. After inference, the "
-            "processor targets -16 LUFS with a -1 dBTP ceiling; peak protection takes priority."
-        ),
-        deliverable="Compare the input with the mastered result, then download it in Export Studio.",
-    )
-    st.caption(
-        "MossFormer2_SE_48K runs only when you select Run Voice Enhancement. "
-        "Provision its weights once with `python -m utils.setup_voice_models`."
-    )
+# Streamlit fragments isolate widget reruns. Fall back to a no-op decorator when
+# older runtimes or unit-test mocks do not expose ``st.fragment``.
+_safe_fragment = getattr(st, "fragment", lambda fn: fn)
+
+
+def _rerun_full_app() -> None:
+    """Force the export/telemetry tabs to refresh after a model run."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:  # Older Streamlit without scoped reruns.
+        st.rerun()
+
+
+@_safe_fragment
+def _render_enhancer_controls(source, loaded: LoadedAudio) -> VoiceTransformResult | None:
     if st.button("Run Voice Enhancement", type="primary", width="stretch", key="voice_run_enhancement"):
         st.session_state.pop("voice_transform_result", None)
         st.session_state.pop("voice_enhancement_error", None)
@@ -43,6 +44,8 @@ def render_tab_neural_enhancer(source, loaded: LoadedAudio) -> VoiceTransformRes
             st.session_state["voice_enhancement_error"] = str(exc) or type(exc).__name__
         else:
             st.session_state["voice_transform_result"] = result
+        # A fragment rerun would leave Export Studio stale; refresh the app once.
+        _rerun_full_app()
 
     result = st.session_state.get("voice_transform_result")
     if error := st.session_state.get("voice_enhancement_error"):
@@ -67,3 +70,20 @@ def render_tab_neural_enhancer(source, loaded: LoadedAudio) -> VoiceTransformRes
             st.audio(player_wav(result.transformed_audio, result.sample_rate), format="audio/wav")
             st.caption(f"Mastered mono at {result.sample_rate / 1000:g} kHz")
     return result
+
+
+def render_tab_neural_enhancer(source, loaded: LoadedAudio) -> VoiceTransformResult | None:
+    render_tab_guidance_header(
+        title="Speech Enhancement",
+        objective="Reduce background noise in a completed speech recording.",
+        methodology=(
+            "Run MossFormer2_SE_48K on the clip in mono at 48 kHz. After inference, the "
+            "processor targets -16 LUFS with a -1 dBTP ceiling; peak protection takes priority."
+        ),
+        deliverable="Compare the input with the mastered result, then download it in Export Studio.",
+    )
+    st.caption(
+        "MossFormer2_SE_48K runs only when you select Run Voice Enhancement. "
+        "Provision its weights once with `python -m utils.setup_voice_models`."
+    )
+    return _render_enhancer_controls(source, loaded)

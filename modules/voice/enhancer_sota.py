@@ -21,6 +21,18 @@ _SMALL_GPU = 4 * 1024**3
 # Leave room below 2.2 GB for the CUDA context and non-PyTorch allocations.
 _ALLOCATOR_LIMIT = 1_600_000_000
 _WORKER_LOCK = threading.Lock()
+# Host-process references to a cached engine/model. Inference itself runs in a
+# private worker, but tests and desktop integrations may stash a reference here.
+_MODEL_CACHE: dict[str, object] = {}
+
+
+def release_cached_model() -> None:
+    """Drop cached MossFormer2 references so a modality switch can reclaim VRAM."""
+    _MODEL_CACHE.clear()
+
+
+# Backwards-friendly alias for callers that spell the action differently.
+clear_model_cache = release_cached_model
 
 
 class VoiceEnhancementError(RuntimeError):

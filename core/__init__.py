@@ -21,6 +21,7 @@ from core.ingestion_engine import (
     detect_encoding,
     get_excel_sheet_names,
     ingest_dataset,
+    optimize_dataframe_memory,
     parse_mixed_dates,
     read_arrow,
     read_delimited,
@@ -37,6 +38,12 @@ from core.model_registry import (
     ExecutionTier,
     ModelMeta,
     ModelRegistry,
+)
+from core.modality_lifecycle import (
+    MODALITY_BUFFER_KEYS,
+    VALID_MODALITIES,
+    release_cuda_workspace,
+    switch_active_modality,
 )
 
 __all__ = [
@@ -67,8 +74,14 @@ __all__ = [
     "read_arrow",
     "read_json_flattened",
     "ingest_dataset",
+    "optimize_dataframe_memory",
     # Dataset Manager (4-Tier Storage)
     "DatasetManager",
     "DatasetVersionInfo",
     "DeliverableArtifact",
+    # Cross-Modality Resource Lifecycle
+    "VALID_MODALITIES",
+    "MODALITY_BUFFER_KEYS",
+    "switch_active_modality",
+    "release_cuda_workspace",
 ]

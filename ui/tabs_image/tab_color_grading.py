@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import streamlit as st
 
+from core.modality_lifecycle import release_cuda_workspace
 from modules.image.color_engine import COLOR_GRADING_PRESETS
 from modules.image.pipeline_image import GradeSettings, bind_image_buffer
-from ui.tabs_image.common import bgr_to_display
+from ui.tabs_image.common import bgr_to_display, make_ui_proxy_image
 from ui.theme import badge
 from ui.utils_ux import render_tab_guidance_header
 
@@ -128,16 +129,32 @@ def render_tab_color(uploaded_file) -> None:
         st.rerun()
 
     settings = GradeSettings(wb_method, preset, lift, gamma, gain, saturation)
-    if settings != current or (apply_clicked and buffer.graded_bgr is None):
-        base_img = st.session_state["image_buffer"].get_base_for_color_grading()
-        buffer = buffer.with_grading(settings.apply(base_img), settings)
-        bind_image_buffer(st.session_state, buffer)
     if apply_clicked:
+        base_img = buffer.get_base_for_color_grading()
+        graded = settings.apply(base_img)
+        del base_img
+        buffer = buffer.with_grading(graded, settings)
+        bind_image_buffer(st.session_state, buffer)
+        del graded
+        release_cuda_workspace()
         st.success(f"Applied color pipeline (WB={wb_method}, preset={preset}).")
+    elif settings != current:
+        # A pending grade changes the final pixels, so any cached export is stale.
+        st.session_state.pop("image_export_zip_bytes", None)
+        st.session_state.pop("image_export_result", None)
+        st.caption(
+            "Live preview is rendered from a ≤1024 px proxy. Click "
+            "**Apply Color Pipeline** to write the full-resolution result."
+        )
 
     left, right = st.columns(2)
     restored = buffer.restored_bgr is not None
+    base_for_preview = buffer.restored_bgr if restored else buffer.raw_bgr
     left.markdown("**Restored Base**" if restored else "**Original Raw**")
-    left.image(bgr_to_display(buffer.restored_bgr if restored else buffer.raw_bgr), width="stretch")
+    left.image(bgr_to_display(make_ui_proxy_image(base_for_preview)), width="stretch")
     right.markdown("**Color Graded Output**")
-    right.image(bgr_to_display(buffer.get_final_output()), width="stretch")
+    if buffer.graded_bgr is not None and settings == current:
+        preview_source = buffer.get_final_output()
+    else:
+        preview_source = settings.apply(make_ui_proxy_image(base_for_preview))
+    right.image(bgr_to_display(make_ui_proxy_image(preview_source)), width="stretch")

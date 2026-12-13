@@ -5,6 +5,7 @@ from __future__ import annotations
 import cv2
 import streamlit as st
 
+from modules.video.artifacts import load_keyframe_thumbnail
 from ui.utils_ux import render_tab_guidance_header
 
 
@@ -27,7 +28,8 @@ def render_tab_video_color(result) -> None:
     )
     keyframes = result.module_result.artifacts["keyframes"]
     processed_frames = result.transformed_frames
-    if not keyframes or not processed_frames:
+    thumbnails = (result.metadata or {}).get("keyframe_thumbnails")
+    if not keyframes or (not processed_frames and not thumbnails):
         st.info("Run the video pipeline to inspect stabilized frames.")
         return
 
@@ -64,8 +66,19 @@ def render_tab_video_color(result) -> None:
         )
     else:
         frame_idx = 0
+    graded_frame = None
+    if thumbnails:
+        graded_frame = load_keyframe_thumbnail(thumbnails, frame_idx)
+    if graded_frame is None and processed_frames:
+        graded_frame = processed_frames[frame_idx]
+
     left, right = st.columns(2)
     left.markdown("**Raw Keyframe**")
     left.image(_bgr_to_rgb(keyframes[frame_idx].image_bgr), width="stretch")
     right.markdown("**EMA Stabilized & Graded**")
-    right.image(_bgr_to_rgb(processed_frames[frame_idx]), width="stretch")
+    if graded_frame is None:
+        right.info("Scrubber thumbnail is unavailable for this frame.")
+    else:
+        right.image(_bgr_to_rgb(graded_frame), width="stretch")
+        if thumbnails:
+            right.caption("Loaded from a 640 px scrubber JPEG on disk.")

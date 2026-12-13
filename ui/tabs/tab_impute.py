@@ -24,6 +24,49 @@ from ui.theme import (
 from ui.utils_ux import render_tab_guidance_header
 
 
+def _dataset_fingerprint(df: pd.DataFrame) -> int:
+    """Deterministic content fingerprint used as a cache key."""
+    if df is None:
+        return 0
+    try:
+        value_hash = int(pd.util.hash_pandas_object(df, index=True).sum())
+    except (TypeError, ValueError):
+        value_hash = hash(df.shape)
+    return value_hash ^ hash(tuple(str(column) for column in df.columns))
+
+
+@st.cache_data(max_entries=3, ttl=1800, show_spinner=False)
+def _cached_impute(
+    source_version: str,
+    dataset_fingerprint: int,
+    strategy: str,
+    add_mnar: bool,
+    drop_high: bool,
+    column_strategies: tuple,
+    step_id: int,
+):
+    """Cache the expensive imputation fit/transform for a source + config."""
+    del dataset_fingerprint
+    from modules.imputation.imputer import (
+        ImputationStrategy,
+        MissingValueImputer,
+    )
+
+    src_df = st.session_state["dataset_versions"][source_version]
+    imputer = MissingValueImputer(
+        default_strategy=ImputationStrategy(strategy),
+        drop_high_missing=drop_high,
+    )
+    return imputer.impute(
+        df=src_df,
+        strategy=strategy,
+        column_strategies=dict(column_strategies) if column_strategies else None,
+        add_mnar_indicators=add_mnar,
+        dataset_version=source_version,
+        start_step_id=step_id,
+    )
+
+
 def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
     """Renders imputation strategy controls and returns selected config."""
     st.markdown(section_header("🧩 Imputation Strategy"), unsafe_allow_html=True)
@@ -213,7 +256,12 @@ def _render_imputation_preview(
             ),
             deliverable="A read-only baseline sample; a column can have missing values outside these rows.",
         )
-        st.dataframe(original_df[preview_cols].head(20), width="stretch", hide_index=False)
+        before_preview = original_df[preview_cols].head(500)
+        st.dataframe(before_preview, width="stretch", hide_index=False)
+        st.caption(
+            f"Showing {len(before_preview):,} of {len(original_df):,} rows. "
+            "Downloads export the full dataset."
+        )
 
     with after_tab:
         render_tab_guidance_header(
@@ -225,7 +273,12 @@ def _render_imputation_preview(
             ),
             deliverable="A sample of `v2_imputed` to inspect before anomaly detection; filled cells are estimates, not observations.",
         )
-        st.dataframe(imputed_df[preview_cols].head(20), width="stretch", hide_index=False)
+        after_preview = imputed_df[preview_cols].head(500)
+        st.dataframe(after_preview, width="stretch", hide_index=False)
+        st.caption(
+            f"Showing {len(after_preview):,} of {len(imputed_df):,} rows. "
+            "Downloads export the full dataset."
+        )
 
     with diff_tab:
         render_tab_guidance_header(
@@ -342,16 +395,6 @@ def render_impute_tab(
         else:
             with st.spinner("Evaluating CV-RMSE across MICE, KNN, and Simple Imputers..."):
                 try:
-                    from modules.imputation.imputer import (
-                        MissingValueImputer,
-                        ImputationStrategy,
-                    )
-
-                    imputer = MissingValueImputer(
-                        default_strategy=ImputationStrategy(strategy),
-                        drop_high_missing=drop_high,
-                    )
-
                     downstream_modules = {"imputation", "anomaly"}
                     retained_actions = [
                         action
@@ -363,13 +406,14 @@ def render_impute_tab(
                         default=0,
                     ) + 1
 
-                    tr = imputer.impute(
-                        df=src_df,
-                        strategy=strategy,
-                        column_strategies=col_strategies if col_strategies else None,
-                        add_mnar_indicators=add_mnar,
-                        dataset_version=source_version,
-                        start_step_id=step_id,
+                    tr = _cached_impute(
+                        source_version,
+                        _dataset_fingerprint(src_df),
+                        strategy,
+                        add_mnar,
+                        drop_high,
+                        tuple(sorted(col_strategies.items())) if col_strategies else (),
+                        step_id,
                     )
 
                     if tr.status == ExecutionStatus.SUCCESS and tr.transformed_df is not None:
@@ -494,4 +538,9 @@ def render_impute_tab(
         "Dtype": [str(df[c].dtype) for c in null_info.index],
     }).sort_values("Null %", ascending=False).reset_index(drop=True)
 
-    st.dataframe(missing_df, width="stretch", hide_index=True)
+    missing_preview = missing_df.head(500)
+    st.dataframe(missing_preview, width="stretch", hide_index=True)
+    st.caption(
+        f"Showing {len(missing_preview):,} of {len(missing_df):,} columns. "
+        "Downloads export the full dataset."
+    )

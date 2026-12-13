@@ -20,6 +20,7 @@ import streamlit as st
 import pandas as pd
 
 from core.dataset_manager import DatasetManager
+from core.modality_lifecycle import switch_active_modality
 from ui.theme import COLORS, badge, section_header
 from ui.utils_ux import render_tab_guidance_header
 
@@ -30,6 +31,92 @@ TABULAR_UPLOAD_TYPES = [
 IMAGE_UPLOAD_TYPES = ["zip", "png", "jpg", "jpeg", "webp"]
 VOICE_UPLOAD_TYPES = ["wav", "mp3", "flac", "ogg", "m4a"]
 VIDEO_UPLOAD_TYPES = ["mp4", "avi", "mov", "mkv", "webm"]
+
+
+# ---------------------------------------------------------------------------
+# Cached Sidebar Telemetry (TTL keeps widget reruns near-zero cost)
+# ---------------------------------------------------------------------------
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_hardware_telemetry() -> dict:
+    """Detect system RAM and GPU VRAM once per short TTL window."""
+    telemetry = {"ram_gb": 0.0, "gpu_vram_gb": 0.0}
+    try:
+        from utils.auto_tune_env import detect_gpu_vram_gb, detect_system_ram_gb
+
+        ram_gb, _ = detect_system_ram_gb()
+        vram_gb, _ = detect_gpu_vram_gb()
+        telemetry["ram_gb"] = float(ram_gb)
+        telemetry["gpu_vram_gb"] = float(vram_gb)
+    except Exception:
+        pass
+    return telemetry
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_model_registry_summary() -> dict:
+    """Report how many registered neural models have local weights ready."""
+    try:
+        from core.model_registry import ExecutionTier, ModelRegistry
+
+        total = len(ModelRegistry.REGISTRY)
+        ready = sum(
+            1
+            for key in ModelRegistry.REGISTRY
+            if ModelRegistry.resolve_tier(key) == ExecutionTier.SOTA_NEURAL
+        )
+        return {"total": total, "ready": ready}
+    except Exception:
+        return {"total": 0, "ready": 0}
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_dataset_summary(
+    dataset_path: str,
+    mtime_ns: int,
+    version: str,
+) -> dict:
+    """Compute shape/null/memory stats once per dataset path, mtime, version."""
+    del dataset_path, mtime_ns
+    versions = st.session_state.get("dataset_versions", {})
+    df = versions.get(version) if isinstance(versions, dict) else None
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return {"rows": 0, "cols": 0, "null_pct": 0.0, "memory_mb": 0.0}
+    rows, cols = df.shape
+    null_pct = round(df.isnull().sum().sum() / max(rows * cols, 1) * 100, 1)
+    memory_mb = round(df.memory_usage(deep=True).sum() / 1e6, 2)
+    return {
+        "rows": int(rows),
+        "cols": int(cols),
+        "null_pct": float(null_pct),
+        "memory_mb": float(memory_mb),
+    }
+
+
+def _dataset_stat_key(version: str) -> tuple[str, int]:
+    """Return a cheap path/mtime cache key for the active dataset."""
+    source = str(st.session_state.get("current_filename") or "")
+    mtime_ns = 0
+    if source:
+        try:
+            path = Path(source)
+            if path.is_file():
+                mtime_ns = int(path.stat().st_mtime_ns)
+        except OSError:
+            mtime_ns = 0
+    return source, mtime_ns
+
+
+def _render_runtime_telemetry() -> None:
+    """Render cached hardware and model-registry readiness captions."""
+    telemetry = _cached_hardware_telemetry()
+    registry = _cached_model_registry_summary()
+    st.markdown(section_header("🖥 Runtime"), unsafe_allow_html=True)
+    memory_label = (
+        f"{telemetry['gpu_vram_gb']:.1f} GB" if telemetry["gpu_vram_gb"] > 0 else "CPU only"
+    )
+    st.caption(f"System RAM: {telemetry['ram_gb']:.1f} GB · GPU VRAM: {memory_label}")
+    st.caption(f"Neural models ready: {registry['ready']}/{registry['total']}")
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +241,8 @@ def _clear_workspace_data() -> None:
         "video_custom_output_fps",
         "video_custom_preview_frame",
         "video_custom_preview_error",
+        "video_keyframe_thumbnails",
+        "video_keyframe_thumbnail_error",
     ):
         st.session_state.pop(key, None)
 
@@ -252,13 +341,13 @@ def render_sidebar_ingestion(
         ),
     )
     if selected_modality != st.session_state.get("active_modality"):
+        switch_active_modality(selected_modality, st.session_state)
         _clear_workspace_data()
         st.session_state.pop("file_uploader_tabular", None)
         st.session_state.pop("file_uploader_image", None)
         st.session_state.pop("file_uploader_voice", None)
         st.session_state.pop("voice_input_source", None)
         st.session_state.pop("file_uploader_video", None)
-        st.session_state["active_modality"] = selected_modality
         st.rerun()
 
     if selected_modality == "image":
@@ -547,9 +636,11 @@ def _render_version_panel() -> None:
         st.session_state["active_version"] = selected
         st.rerun()
 
-    df: pd.DataFrame = versions[selected].copy(deep=True)
-    rows, cols = df.shape
-    null_pct = round(df.isnull().sum().sum() / max(rows * cols, 1) * 100, 1)
+    dataset_path, mtime_ns = _dataset_stat_key(selected)
+    summary = _cached_dataset_summary(dataset_path, mtime_ns, selected)
+    rows, cols = summary["rows"], summary["cols"]
+    null_pct = summary["null_pct"]
+    mem_mb = summary["memory_mb"]
 
     col1, col2 = st.columns(2)
     with col1:
@@ -557,7 +648,6 @@ def _render_version_panel() -> None:
         st.metric("Nulls", f"{null_pct}%")
     with col2:
         st.metric("Cols", f"{cols:,}")
-        mem_mb = round(df.memory_usage(deep=True).sum() / 1e6, 2)
         st.metric("Memory", f"{mem_mb} MB")
 
     # Rollback button
@@ -702,6 +792,11 @@ def render_sidebar(
 
         # ── Ingestion Panel ───────────────────────────────────────────────
         render_sidebar_ingestion(detect_file_modality)
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # ── Runtime Telemetry (cached) ────────────────────────────────────
+        _render_runtime_telemetry()
 
         st.markdown("<br>", unsafe_allow_html=True)
 

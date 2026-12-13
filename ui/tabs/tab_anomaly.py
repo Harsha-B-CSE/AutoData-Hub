@@ -275,6 +275,42 @@ def _source_fingerprint(df: pd.DataFrame) -> int:
     return value_hash ^ column_hash
 
 
+@st.cache_data(max_entries=3, ttl=1800, show_spinner=False)
+def _cached_detect_anomalies(
+    source_version: str,
+    dataset_fingerprint: int,
+    contamination: float,
+    algorithms: tuple[str, ...],
+    threshold_mode: str,
+    k_sigma: float,
+    min_vote_ratio: float,
+    step_id: int,
+) -> tuple:
+    """Cache the ensemble fit/score pass for one source fingerprint + config."""
+    del dataset_fingerprint
+    from modules.anomaly.detector import detect_anomalies
+
+    src_df = st.session_state["dataset_versions"][source_version]
+    return detect_anomalies(
+        df=src_df,
+        contamination=contamination,
+        algorithms=list(algorithms),
+        dataset_version=source_version,
+        start_step_id=step_id,
+        threshold_mode=threshold_mode,
+        k_sigma=k_sigma,
+        min_vote_ratio=min_vote_ratio,
+    )
+
+
+@st.cache_data(max_entries=3, ttl=1800, show_spinner=False)
+def _cached_winsor_preflight(source_version: str, dataset_fingerprint: int) -> tuple:
+    """Cache Q01/Q99 profiling for an unchanged source dataset."""
+    del dataset_fingerprint
+    src_df = st.session_state["dataset_versions"][source_version]
+    return _build_winsor_preflight(src_df)
+
+
 def _build_committed_anomaly_results(
     detection_tr: TransformResult,
     detection_mr: ModuleResult,
@@ -734,13 +770,17 @@ def _render_anomaly_table(df: pd.DataFrame) -> None:
     if "anomaly_score_ensemble" in table.columns:
         table = table.sort_values("anomaly_score_ensemble", ascending=False)
 
+    preview = table.head(500)
     st.dataframe(
-        table.head(50),
+        preview,
         width="stretch",
         height=300,
     )
 
-    st.caption(f"Showing top 50 of {len(anom_df)} flagged anomalies (sorted by ensemble score).")
+    st.caption(
+        f"Showing top {len(preview):,} of {len(anom_df):,} flagged anomalies "
+        "(sorted by ensemble score). Downloads export the full dataset."
+    )
 
 
 def _render_audit_log(transform_result) -> None:
@@ -874,15 +914,15 @@ def render_anomaly_tab(
                             default=0,
                         ) + 1
 
-                        tr, mr = detect_anomalies(
-                            df=src_df,
-                            contamination=contamination,
-                            algorithms=selected_algos,
-                            dataset_version=source_version,
-                            start_step_id=step_id,
-                            threshold_mode=threshold_mode,
-                            k_sigma=3.0,
-                            min_vote_ratio=0.66,
+                        tr, mr = _cached_detect_anomalies(
+                            source_version,
+                            _source_fingerprint(src_df),
+                            float(contamination),
+                            tuple(selected_algos),
+                            threshold_mode,
+                            3.0,
+                            0.66,
+                            step_id,
                         )
 
                         if (
@@ -914,7 +954,9 @@ def render_anomaly_tab(
                                 )
                                 st.rerun()
                             elif mitigation_strategy == "winsorize":
-                                impact_table, bounds = _build_winsor_preflight(src_df)
+                                impact_table, bounds = _cached_winsor_preflight(
+                                    source_version, _source_fingerprint(src_df)
+                                )
                                 if not bounds:
                                     no_op_metrics = dict(mr.metrics)
                                     no_op_metrics.update({

@@ -19,6 +19,20 @@ from core.schema_inference import (
     TransformationAction,
     TransformResult,
 )
+try:
+    from core.modality_lifecycle import release_cuda_workspace
+except Exception:  # pragma: no cover - defensive fallback for partial installs
+    def release_cuda_workspace() -> None:
+        import gc
+
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 from modules.image.color_engine import ColorTriplet
 from modules.image.gpu_manager import get_cached_hardware_context
 from modules.video.color_engine_video import (
@@ -158,6 +172,10 @@ def process_video_pipeline(
     started = time.perf_counter()
     audit_log: List[str] = []
     actions: List[TransformationAction] = []
+
+    # Defragment host/device arenas before the CUDA workspace budget is read so
+    # remnants from Image or Voice models cannot force a false Tier-1 fallback.
+    release_cuda_workspace()
 
     if memory_budget_bytes is None:
         memory_budget_bytes = get_video_memory_budget_bytes()

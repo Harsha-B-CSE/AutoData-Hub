@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -16,6 +17,105 @@ if TYPE_CHECKING:
     from modules.voice.pipeline_voice import VoiceTransformResult
 
 
+_MAX_WAVEFORM_POINTS = 4_000
+_CHUNK_SECONDS = 5.0
+
+
+def _telemetry_cache_key(loaded: LoadedAudio, result: VoiceTransformResult | None) -> str:
+    """Stable key for one decoded input and its current enhanced output."""
+    parts = [
+        str(st.session_state.get("voice_source_fingerprint") or ""),
+        loaded.filename,
+        str(loaded.sample_rate),
+    ]
+    if result is not None:
+        audio = result.transformed_audio
+        parts.extend([
+            str(result.sample_rate),
+            str(0 if audio is None else int(np.asarray(audio).size)),
+            f"{float(result.execution_time_ms):.3f}",
+        ])
+    return "|".join(parts)
+
+
+def _downsample_waveform(
+    audio: np.ndarray,
+    rate: int,
+    max_points: int = _MAX_WAVEFORM_POINTS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return time/value arrays with at most *max_points* browser samples."""
+    if audio.size == 0 or rate <= 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+    stride = max(1, math.ceil(audio.size / max_points))
+    values = np.asarray(audio)[::stride]
+    if values.size > max_points:
+        values = values[:max_points]
+    times = np.arange(values.size, dtype=np.float64) * stride / float(rate)
+    return times, values
+
+
+@st.cache_data(max_entries=4, ttl=1800, show_spinner=False)
+def _cached_waveform_plot_data(
+    audio_file_hash: str,
+    sample_rate: int,
+    chunk_seconds: float,
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """Downsample input/enhanced waveforms once per audio key."""
+    del audio_file_hash, chunk_seconds
+    loaded = st.session_state.get("voice_loaded_audio")
+    if loaded is None:
+        return []
+    signals = [("Input", loaded.waveform, loaded.sample_rate)]
+    result = st.session_state.get("voice_transform_result")
+    if result is not None and result.transformed_audio is not None:
+        signals.append(("Enhanced", result.transformed_audio, result.sample_rate))
+    series = []
+    for label, audio, rate in signals:
+        times, values = _downsample_waveform(np.asarray(audio), int(rate or sample_rate))
+        series.append((label, times, values))
+    return series
+
+
+@st.cache_data(max_entries=4, ttl=1800, show_spinner=False)
+def _cached_spectral_diagnostics(
+    audio_file_hash: str,
+    sample_rate: int,
+    chunk_seconds: float,
+) -> list[dict]:
+    """Cache Welch/SNR diagnostics for the measured interval."""
+    del audio_file_hash
+    from modules.voice.tuner import analyze_audio_spectrum
+
+    loaded = st.session_state.get("voice_loaded_audio")
+    if loaded is None:
+        return []
+    result = st.session_state.get("voice_transform_result")
+    signals = [("Input", loaded.waveform, loaded.sample_rate, None)]
+    if result is not None and result.transformed_audio is not None:
+        levels = (result.module_result.metrics if result.module_result else {}).get(
+            "enhanced"
+        )
+        signals.append(("Enhanced", result.transformed_audio, result.sample_rate, levels))
+    rows = []
+    for label, audio, rate, levels in signals:
+        frames = max(8, int(float(chunk_seconds) * int(rate or sample_rate)))
+        window = np.asarray(audio, dtype=np.float32)[:frames]
+        if window.ndim == 2:
+            window = window.mean(axis=1, dtype=np.float32)
+        spectrum = analyze_audio_spectrum(window, int(rate or sample_rate))
+        bands = spectrum.get("band_energies", {})
+        rows.append({
+            "Signal": label,
+            "LUFS (est.)": spectrum["lufs_est"],
+            "Crest factor (dB)": spectrum["crest_factor_db"],
+            "Sub-bass": round(float(bands.get("sub_bass", 0.0)) * 100, 2),
+            "Mids": round(float(bands.get("mids", 0.0)) * 100, 2),
+            "Highs": round(float(bands.get("highs", 0.0)) * 100, 2),
+            "SNR (dB)": None if not levels else levels.get("snr_db"),
+        })
+    return rows
+
+
 def render_tab_telemetry(loaded: LoadedAudio, result: VoiceTransformResult | None) -> None:
     render_tab_guidance_header(
         title="Voice Telemetry",
@@ -26,6 +126,7 @@ def render_tab_telemetry(loaded: LoadedAudio, result: VoiceTransformResult | Non
         ),
         deliverable="An input preview before processing, then a side-by-side audio comparison and run details.",
     )
+    telemetry_key = _telemetry_cache_key(loaded, result)
     signals = [("Input", loaded.waveform, loaded.sample_rate)]
     if result is None:
         st.caption("Showing the decoded input only. Output measurements appear after a successful run.")
@@ -53,12 +154,25 @@ def render_tab_telemetry(loaded: LoadedAudio, result: VoiceTransformResult | Non
         with st.expander("Processing details"):
             st.json({"mastering": metrics["mastering"], "steps": result.step_queue})
 
+        spectral_rows = _cached_spectral_diagnostics(
+            telemetry_key,
+            loaded.sample_rate,
+            _CHUNK_SECONDS,
+        )
+        if spectral_rows:
+            st.markdown(f"**Spectral diagnostics (first {_CHUNK_SECONDS:g} s)**")
+            st.dataframe(spectral_rows, hide_index=True, width="stretch")
+
     st.subheader("Waveform")
     figure = go.Figure()
-    for (label, audio, rate), color in zip(signals, ("#8B5CF6", "#34D399")):
-        stride = max(1, (audio.size + 7_999) // 8_000)
+    plot_series = _cached_waveform_plot_data(
+        telemetry_key,
+        loaded.sample_rate,
+        _CHUNK_SECONDS,
+    )
+    for (label, times, values), color in zip(plot_series, ("#8B5CF6", "#34D399")):
         figure.add_scattergl(
-            name=label, x=np.arange(0, audio.size, stride) / rate, y=audio[::stride],
+            name=label, x=times, y=values,
             mode="lines", line={"color": color, "width": 1},
             hovertemplate="%{x:.3f} s<br>%{y:.4f}<extra>%{fullData.name}</extra>",
         )
@@ -71,7 +185,7 @@ def render_tab_telemetry(loaded: LoadedAudio, result: VoiceTransformResult | Non
     st.subheader("Spectrogram")
     st.caption("First five seconds, with the same frequency and magnitude scales for both signals.")
     for column, (label, audio, rate) in zip(st.columns(len(signals)), signals, strict=True):
-        preview = audio[:5 * rate]
+        preview = audio[: int(_CHUNK_SECONDS * rate)]
         if preview.size < 32:
             column.caption(f"{label}: too few samples for a spectrogram.")
             continue

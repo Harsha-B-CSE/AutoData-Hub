@@ -13,6 +13,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from core.modality_lifecycle import switch_active_modality
 from ui.theme import inject_theme, COLORS
 from ui.sidebar import render_sidebar
 from ui.tabs.tab_audit import render_audit_tab
@@ -205,6 +206,16 @@ def main() -> None:
 
     # ── Sidebar: Ingestion + Version Selector + Module Config ───────────────
     render_sidebar(detect_file_modality)
+
+    # ── Cross-Modality Resource Lifecycle ───────────────────────────────────
+    # The sidebar radio is the modality tab selector; route every selection
+    # through the lifecycle manager so inactive heavy buffers and CUDA arenas
+    # are released before the selected workspace renders.
+    selected_modality = st.session_state.get(
+        "modality_selector",
+        st.session_state.get("active_modality", "tabular"),
+    )
+    switch_active_modality(selected_modality, st.session_state)
 
     active_modality = st.session_state.get("active_modality", "tabular")
     if active_modality == "image":

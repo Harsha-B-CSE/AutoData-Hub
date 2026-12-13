@@ -12,6 +12,26 @@ from ui.tabs_voice.tab_voice_export import render_tab_voice_export
 from ui.utils_ux import render_tab_guidance_header
 
 
+@st.cache_data(max_entries=4, ttl=1800, show_spinner=False)
+def _cached_audio_summary(
+    audio_file_hash: str,
+    sample_rate: int,
+    chunk_seconds: float,
+) -> dict:
+    """Cache the inexpensive source summary used by the header metrics."""
+    del audio_file_hash, sample_rate, chunk_seconds
+    loaded = st.session_state.get("voice_loaded_audio")
+    if loaded is None:
+        return {"duration_s": 0.0, "source_rate": 0, "source_channels": 0, "decoder": "—"}
+    rate = loaded.sample_rate or 1
+    return {
+        "duration_s": round(float(loaded.waveform.size) / float(rate), 2),
+        "source_rate": int(loaded.source_sample_rate),
+        "source_channels": int(loaded.source_channels),
+        "decoder": str(loaded.decoder).upper(),
+    }
+
+
 def _clear_voice_source() -> None:
     for key in ("voice_source_fingerprint", "voice_loaded_audio", "voice_transform_result", "voice_enhancement_error"):
         st.session_state.pop(key, None)
@@ -55,11 +75,15 @@ def render_voice_app(uploaded_file) -> None:
         return
 
     loaded = st.session_state["voice_loaded_audio"]
+    source_key = str(
+        st.session_state.get("voice_source_fingerprint") or loaded.filename
+    )
+    summary = _cached_audio_summary(source_key, loaded.sample_rate, 5.0)
     duration, rate, channels, decoder = st.columns(4)
-    duration.metric("Duration", f"{loaded.waveform.size / loaded.sample_rate:.2f} s")
-    rate.metric("Source Rate", f"{loaded.source_sample_rate / 1000:g} kHz")
-    channels.metric("Source Channels", loaded.source_channels)
-    decoder.metric("Decoder", loaded.decoder.upper())
+    duration.metric("Duration", f"{summary['duration_s']:.2f} s")
+    rate.metric("Source Rate", f"{summary['source_rate'] / 1000:g} kHz")
+    channels.metric("Source Channels", summary["source_channels"])
+    decoder.metric("Decoder", summary["decoder"])
 
     enhance, telemetry, export = st.tabs(["🧠 Speech Enhancement", "🔍 Telemetry", "📄 Export Studio"])
     with enhance:
