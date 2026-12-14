@@ -75,9 +75,10 @@ def _cached_dataset_summary(
     dataset_path: str,
     mtime_ns: int,
     version: str,
+    frame_identity: tuple,
 ) -> dict:
-    """Compute shape/null/memory stats once per dataset path, mtime, version."""
-    del dataset_path, mtime_ns
+    """Compute shape/null/memory stats once per dataset identity and version."""
+    del dataset_path, mtime_ns, frame_identity
     versions = st.session_state.get("dataset_versions", {})
     df = versions.get(version) if isinstance(versions, dict) else None
     if not isinstance(df, pd.DataFrame) or df.empty:
@@ -91,6 +92,25 @@ def _cached_dataset_summary(
         "null_pct": float(null_pct),
         "memory_mb": float(memory_mb),
     }
+
+
+def _dataset_frame_identity(version: str) -> tuple:
+    """Return a cheap identity for the version's current DataFrame object.
+
+    Imputation replaces the canonical ``v2_imputed`` frame object; including
+    its object identity and shape in the cache key forces the sidebar metrics
+    to refresh immediately instead of showing a stale 30-second snapshot.
+    """
+    versions = st.session_state.get("dataset_versions", {})
+    frame = versions.get(version) if isinstance(versions, dict) else None
+    if not isinstance(frame, pd.DataFrame):
+        return ("missing", 0, 0, ())
+    return (
+        id(frame),
+        int(frame.shape[0]),
+        int(frame.shape[1]),
+        tuple(map(str, frame.columns)),
+    )
 
 
 def _dataset_stat_key(version: str) -> tuple[str, int]:
@@ -637,7 +657,12 @@ def _render_version_panel() -> None:
         st.rerun()
 
     dataset_path, mtime_ns = _dataset_stat_key(selected)
-    summary = _cached_dataset_summary(dataset_path, mtime_ns, selected)
+    summary = _cached_dataset_summary(
+        dataset_path,
+        mtime_ns,
+        selected,
+        _dataset_frame_identity(selected),
+    )
     rows, cols = summary["rows"], summary["cols"]
     null_pct = summary["null_pct"]
     mem_mb = summary["memory_mb"]

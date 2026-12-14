@@ -3,6 +3,25 @@ from typing import Dict, Any, Tuple, Optional, List
 import cv2
 import numpy as np
 
+from modules.image.profiler import assess_image_quality
+
+_STAGE_BY_OPERATION = {
+    "nlm_denoising": "denoise",
+    "gamma_correction": "clahe_tone",
+    "clahe": "clahe_tone",
+    "unsharp_mask": "sharpen",
+}
+
+
+def _executed_stage_order(operations_applied: List[Dict[str, Any]]) -> List[str]:
+    """Map executed classical operation names onto IQA stage vocabulary."""
+    stages: List[str] = []
+    for operation in operations_applied:
+        stage = _STAGE_BY_OPERATION.get(str(operation.get("operation", "")))
+        if stage and (not stages or stages[-1] != stage):
+            stages.append(stage)
+    return stages
+
 def estimate_noise_sigma(gray: np.ndarray) -> float:
     """
     Estimates additive Gaussian noise standard deviation (sigma) using
@@ -265,7 +284,8 @@ PRESET_CONFIGS = {
 def adaptive_enhance_image(
     img: np.ndarray,
     preset: str = "balanced",
-    custom_overrides: Optional[Dict[str, Any]] = None
+    custom_overrides: Optional[Dict[str, Any]] = None,
+    auto_route: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     Adaptive image enhancement engine:
@@ -285,6 +305,8 @@ def adaptive_enhance_image(
 
     # 1. Pre-Analysis
     metrics_before = analyze_image_characteristics(img)
+    iqa_profile: Dict[str, Any] = assess_image_quality(img) if auto_route else {}
+    recommended_stage_order: List[str] = list(iqa_profile.get("recommended_stage_order", []))
     operations_applied: List[Dict[str, Any]] = []
     skipped_operations: List[Dict[str, Any]] = []
 
@@ -310,6 +332,37 @@ def adaptive_enhance_image(
             "metrics_after": metrics_after,
             "operations_applied": operations_applied,
             "skipped_operations": skipped_operations,
+            "auto_route": bool(auto_route),
+            "iqa_profile": iqa_profile,
+            "recommended_stage_order": recommended_stage_order,
+            "executed_stage_order": [],
+        }
+        return processed, audit
+
+    # Blind-IQA clean bypass: balanced, sharp, and noise-free captures keep
+    # only the light color/micro-sharpen finish; never over-filter them here.
+    if auto_route and recommended_stage_order == ["color_grade", "micro_sharpen"]:
+        skipped_operations.append({
+            "operation": "auto_route_clean_bypass",
+            "reason": (
+                "Blind IQA classified this capture as clean and balanced "
+                f"(noise sigma: {iqa_profile.get('noise_sigma')}, blur score: {iqa_profile.get('blur_score')}, "
+                f"exposure: {iqa_profile.get('exposure_status')}); bypassing destructive "
+                "denoise/CLAHE/sharpen stages in favor of the light finish."
+            ),
+        })
+        audit = {
+            "preset": preset_key,
+            "preset_name": cfg["name"],
+            "assessment": "Blind IQA clean bypass: preserving original pixels without destructive over-filtering.",
+            "metrics_before": metrics_before,
+            "metrics_after": metrics_before.copy(),
+            "operations_applied": operations_applied,
+            "skipped_operations": skipped_operations,
+            "auto_route": True,
+            "iqa_profile": iqa_profile,
+            "recommended_stage_order": recommended_stage_order,
+            "executed_stage_order": [],
         }
         return processed, audit
 
@@ -355,6 +408,9 @@ def adaptive_enhance_image(
         clip_lim = float(cfg["clahe_clip_limit"])
         if metrics_before["is_noisy"]:
             clip_lim = min(clip_lim, 1.5)  # Restrain CLAHE on noisy images to prevent amplifying residual grain
+        if iqa_profile.get("exposure_status") == "underexposed" and iqa_profile.get("is_noisy"):
+            # Damped CLAHE (<= 2.0) prevents shadow grain amplification.
+            clip_lim = min(clip_lim, float(iqa_profile.get("clahe_clip_limit", 2.0)))
         processed = apply_lab_clahe(processed, clip_limit=clip_lim)
         operations_applied.append({
             "operation": "clahe",
@@ -417,6 +473,10 @@ def adaptive_enhance_image(
         "metrics_after": metrics_after,
         "operations_applied": operations_applied,
         "skipped_operations": skipped_operations,
+        "auto_route": bool(auto_route),
+        "iqa_profile": iqa_profile,
+        "recommended_stage_order": recommended_stage_order,
+        "executed_stage_order": _executed_stage_order(operations_applied),
     }
 
     return processed, audit

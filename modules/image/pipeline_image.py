@@ -9,7 +9,15 @@ from typing import Any
 
 import numpy as np
 
+from modules.image.adaptive import (
+    PRESET_CONFIGS,
+    adaptive_enhance_image,
+    apply_conservative_unsharp_mask,
+    apply_lab_clahe,
+    apply_nlm_denoising,
+)
 from modules.image.color_engine import apply_auto_white_balance, apply_color_grading
+from modules.image.profiler import assess_image_quality
 
 
 # Total pixel bytes retained across processed ZIP members before eviction.
@@ -99,6 +107,208 @@ class ImagePipelineBuffer:
     def reset_to_raw(self) -> ImagePipelineBuffer:
         return ImagePipelineBuffer(self.raw_bgr)
 
+    def with_auto_route(
+        self,
+        *,
+        auto_route: bool = True,
+        preset: str = "balanced",
+        grade_settings: GradeSettings | None = None,
+    ) -> ImagePipelineBuffer:
+        """Run the blind-IQA auto-routed pipeline at full resolution."""
+        processed, metadata = run_image_pipeline(
+            self.raw_bgr,
+            auto_route=auto_route,
+            preset=preset,
+            grade_settings=grade_settings,
+        )
+        return self.with_restoration(processed, {**self.metadata, **metadata})
+
+
+def _apply_auto_route_stage(
+    image: np.ndarray,
+    stage: str,
+    iqa_profile: dict[str, Any],
+    preset_key: str,
+    grade_settings: GradeSettings | None,
+) -> np.ndarray:
+    cfg = PRESET_CONFIGS.get(preset_key, PRESET_CONFIGS["balanced"])
+    if stage == "denoise":
+        noise_sigma = float(iqa_profile.get("noise_sigma", 0.0) or 0.0)
+        h_val = max(int(cfg["nlm_h"]), min(15, int(noise_sigma * 0.8))) if noise_sigma else int(cfg["nlm_h"])
+        return apply_nlm_denoising(image, h=h_val)
+    if stage == "neural_restore":
+        from modules.image.neural_restoration import run_neural_restoration
+
+        result = run_neural_restoration(
+            image, "NAFNet (Fast Denoise/Deblur)", scale_factor=1
+        )
+        return result["image_bgr"]
+    if stage == "clahe_tone":
+        clip_limit = float(cfg["clahe_clip_limit"])
+        if (
+            iqa_profile.get("exposure_status") == "underexposed"
+            and iqa_profile.get("is_noisy")
+        ):
+            # Damped CLAHE (<= 2.0) prevents shadow grain amplification.
+            clip_limit = min(
+                clip_limit, float(iqa_profile.get("clahe_clip_limit", 2.0))
+            )
+        return apply_lab_clahe(image, clip_limit=clip_limit)
+    if stage == "sharpen":
+        return apply_conservative_unsharp_mask(
+            image,
+            amount=float(cfg["unsharp_amount"]),
+            radius=float(cfg["unsharp_radius"]),
+            threshold=2.0,
+        )
+    if stage == "micro_sharpen":
+        return apply_conservative_unsharp_mask(
+            image, amount=0.25, radius=0.8, threshold=2.0
+        )
+    if stage == "color_grade":
+        return (grade_settings or GradeSettings()).apply(image)
+    raise ValueError(f"Unknown auto-route stage: {stage}")
+
+
+def run_image_pipeline(
+    image_bgr: np.ndarray,
+    *,
+    auto_route: bool = True,
+    preset: str = "balanced",
+    grade_settings: GradeSettings | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Run the image pipeline, optionally routing stages by blind IQA.
+
+    With ``auto_route=True`` (the adaptive-mode default) the image is first
+    assessed with :func:`assess_image_quality`; the recommended stages are
+    then executed in that measured order and the returned metadata carries
+    ``iqa_profile``, ``recommended_stage_order``, and the actually
+    ``executed_stage_order``. With ``auto_route=False`` the classical
+    adaptive enhancer runs unordered-by-IQA and its executed stages are
+    mapped into the same vocabulary.
+    """
+    if image_bgr is None or not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0:
+        raise ValueError("A non-empty image is required to run the image pipeline.")
+    preset_key = str(preset or "balanced").lower()
+    if preset_key not in PRESET_CONFIGS:
+        preset_key = "balanced"
+
+    if not auto_route:
+        processed, audit = adaptive_enhance_image(
+            image_bgr, preset=preset_key, auto_route=False
+        )
+        return processed, {
+            "auto_route": False,
+            "preset": preset_key,
+            "iqa_profile": {},
+            "recommended_stage_order": [],
+            "executed_stage_order": list(audit.get("executed_stage_order", [])),
+            "adaptive_audit": audit,
+        }
+
+    iqa_profile = assess_image_quality(image_bgr)
+    recommended = list(iqa_profile.get("recommended_stage_order", []))
+    working = image_bgr
+    executed: list[str] = []
+    failed: list[dict[str, Any]] = []
+    for stage in recommended:
+        try:
+            working = _apply_auto_route_stage(
+                working, stage, iqa_profile, preset_key, grade_settings
+            )
+            executed.append(stage)
+        except Exception as exc:
+            failed.append(
+                {"stage": stage, "error": f"{type(exc).__name__}: {exc}"}
+            )
+    metadata: dict[str, Any] = {
+        "auto_route": True,
+        "preset": preset_key,
+        "iqa_profile": iqa_profile,
+        "recommended_stage_order": recommended,
+        "executed_stage_order": executed,
+        "clahe_clip_limit": iqa_profile.get("clahe_clip_limit"),
+    }
+    if failed:
+        metadata["failed_stages"] = failed
+    return working, metadata
+
+
+def build_image_lineage_manifest(
+    raw_bgr: np.ndarray,
+    processed_bgr: np.ndarray | None = None,
+    metadata: dict[str, Any] | None = None,
+    *,
+    preset: str = "balanced",
+) -> Any:
+    """Build a ``PipelineManifest`` (modality ``image``) for one image run.
+
+    Captures the deterministic ``input_sha256`` of the raw raster, the IQA
+    profile and executed stage order from the run metadata (assessing the
+    raw raster when they are absent), and before/after quality deltas
+    (``sharpness_delta`` on the normalized blur score and
+    ``dynamic_range_delta``) when a processed raster is supplied.
+    """
+    from core.lineage import PipelineManifest
+
+    run_metadata = dict(metadata or {})
+    iqa_profile = run_metadata.get("iqa_profile") or assess_image_quality(raw_bgr)
+    executed = list(
+        run_metadata.get("executed_stage_order")
+        or iqa_profile.get("recommended_stage_order", [])
+    )
+    quality_delta: dict[str, Any] = {}
+    if processed_bgr is not None:
+        after = assess_image_quality(processed_bgr)
+        quality_delta = {
+            "sharpness_before": iqa_profile.get("blur_score"),
+            "sharpness_after": after.get("blur_score"),
+            "sharpness_delta": round(
+                float(after.get("blur_score", 0.0)) - float(iqa_profile.get("blur_score", 0.0)),
+                6,
+            ),
+            "dynamic_range_before": iqa_profile.get("dynamic_range_p95_p5"),
+            "dynamic_range_after": after.get("dynamic_range_p95_p5"),
+            "dynamic_range_delta": round(
+                float(after.get("dynamic_range_p95_p5", 0.0))
+                - float(iqa_profile.get("dynamic_range_p95_p5", 0.0)),
+                6,
+            ),
+            "noise_sigma_before": iqa_profile.get("noise_sigma"),
+            "noise_sigma_after": after.get("noise_sigma"),
+            "noise_sigma_delta": round(
+                float(after.get("noise_sigma", 0.0)) - float(iqa_profile.get("noise_sigma", 0.0)),
+                6,
+            ),
+            "mean_luma_before": iqa_profile.get("mean_luma"),
+            "mean_luma_after": after.get("mean_luma"),
+            "mean_luma_delta": round(
+                float(after.get("mean_luma", 0.0)) - float(iqa_profile.get("mean_luma", 0.0)),
+                6,
+            ),
+        }
+    snippet = (
+        "from modules.image.pipeline_image import run_image_pipeline\n"
+        f"processed_bgr, metadata = run_image_pipeline(raw_bgr, auto_route=True, preset={str(preset)!r})"
+    )
+    return PipelineManifest.for_artifact(
+        np.ascontiguousarray(raw_bgr).tobytes(),
+        modality="image",
+        parameters={
+            "auto_route": True,
+            "preset": str(preset),
+            "iqa_profile": iqa_profile,
+            "executed_stage_order": executed,
+            "recommended_stage_order": list(
+                iqa_profile.get("recommended_stage_order", [])
+            ),
+            "raw_shape": [int(v) for v in raw_bgr.shape],
+            "raw_dtype": str(raw_bgr.dtype),
+        },
+        quality_delta=quality_delta,
+        reproducible_snippet=snippet,
+    )
+
 
 def _enforce_buffer_cache(state: Any, active_name: str) -> None:
     """Evict derived planes, then whole members, while staying under the cap.
@@ -147,6 +357,8 @@ def bind_image_buffer(state: Any, buffer: ImagePipelineBuffer, *, selecting: boo
     """Bind the active member; keep published UI outputs and downloads in sync."""
     state["image_buffer"] = buffer
     state["processed_image_bgr"] = buffer.get_final_output()
+    # The committed pixels changed; sharpness telemetry must be re-evaluated.
+    state.pop("image_focus_metrics", None)
     if buffer.restored_bgr is None:
         state.pop("image_restoration_metadata", None)
     else:
@@ -154,7 +366,6 @@ def bind_image_buffer(state: Any, buffer: ImagePipelineBuffer, *, selecting: boo
     state.pop("image_export_result", None)
     if selecting:
         state["image_sync_color_widgets"] = True
-        state.pop("image_focus_metrics", None)
         return
     # Untouched ZIP members can be decoded on demand rather than retaining every raw plane.
     name = state["image_selected_name"]

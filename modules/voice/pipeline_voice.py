@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 from time import perf_counter
 from typing import Any
 
@@ -13,7 +14,7 @@ from modules.voice import enhancer_sota
 from modules.voice.audio_loader import load_audio_with_metadata, resample_frames
 from modules.voice.audio_metrics import evaluate_audio_telemetry
 from modules.voice.enhancer_sota import SAMPLE_RATE, VoiceEnhancementError
-from modules.voice.studio_tuner import apply_studio_mastering_chain
+from modules.voice.studio_tuner import apply_broadcast_mastering, apply_studio_mastering_chain
 
 
 @dataclass
@@ -27,7 +28,9 @@ class VoiceTransformResult(TransformResult):
 
 
 def enhance_voice(audio_source: Any, sample_rate: int | None = None, *, preserve_format: bool = False,
-                  channel_axis: int | None = None, dataset_version: str = "audio_upload") -> VoiceTransformResult:
+                  channel_axis: int | None = None, dataset_version: str = "audio_upload",
+                  target_lufs: float = -16.0, true_peak_dbtp: float = -1.0,
+                  enable_vad_gate: bool = True) -> VoiceTransformResult:
     """Return mono 48 kHz speech by default, or retain the source rate and channel layout."""
     started = perf_counter()
     if isinstance(audio_source, tuple) and len(audio_source) == 2 and isinstance(audio_source[0], np.ndarray):
@@ -48,8 +51,9 @@ def enhance_voice(audio_source: Any, sample_rate: int | None = None, *, preserve
     if len(enhanced) < len(raw):
         padding = [(0, len(raw) - len(enhanced))] + [(0, 0)] * (enhanced.ndim - 1)
         enhanced = np.pad(enhanced, padding, mode="edge")
-    output, mastering = apply_studio_mastering_chain(enhanced, loaded.sample_rate,
-                                                      channel_axis=1 if enhanced.ndim == 2 else None)
+    output, mastering = apply_broadcast_mastering(
+        enhanced, loaded.sample_rate, target_lufs=target_lufs,
+        true_peak_dbtp=true_peak_dbtp, enable_vad_gate=enable_vad_gate)
     mastered = perf_counter()
 
     # Blind metrics allocate a full spectrogram. Benchmark the same contiguous
@@ -62,7 +66,12 @@ def enhance_voice(audio_source: Any, sample_rate: int | None = None, *, preserve
             window = window.mean(axis=1, dtype=np.float32)
         return evaluate_audio_telemetry(window, loaded.sample_rate)
 
+    input_sha256 = hashlib.sha256(np.ascontiguousarray(raw, dtype=np.float32).tobytes()).hexdigest()
     metrics = {**inference, "raw": measure(raw), "enhanced": measure(output), "mastering": mastering,
+               "input_sha256": input_sha256,
+               "lufs_before": mastering.get("input_lufs"), "lufs_after": mastering.get("output_lufs"),
+               "true_peak_dbtp": mastering.get("output_true_peak_dbtp"),
+               "vad_speech_ratio": mastering.get("vad_speech_ratio"),
                "input_sample_rate": loaded.source_sample_rate, "output_sample_rate": loaded.sample_rate,
                "input_channels": loaded.source_channels, "output_channels": 1 if output.ndim == 1 else output.shape[1],
                "output_frames": len(output), "decoder": loaded.decoder,
@@ -83,10 +92,91 @@ def enhance_voice(audio_source: Any, sample_rate: int | None = None, *, preserve
         sample_rate=loaded.sample_rate, applied_actions=actions, step_queue=queue,
         execution_time_ms=timing["total"], execution_timing=timing,
         audit_log=[f"Enhanced with {inference['model']} on {inference['device']}.",
-                   "Applied an 80 Hz high-pass and peak-constrained loudness normalization (-1 dBTP)."],
+                   "Applied broadcast mastering: VAD noise conditioning, 75 Hz high-pass, "
+                   "+1.5 dB air shelf, LUFS normalization and a -1 dBTP true-peak limiter."],
         module_result=ModuleResult.success("voice_enhancement", dataset_version, metrics,
                                            {"step_queue": queue, "execution_timing_ms": timing}),
         metadata={"filename": loaded.filename, "metrics": metrics},
+    )
+
+
+def _optional_float(value: Any) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def build_voice_lineage_manifest(result: Any = None, *, metrics: dict | None = None,
+                                 input_sha256: str | None = None,
+                                 sample_rate: int | None = None) -> Any:
+    """Build a ``PipelineManifest`` (modality ``voice``) for one voice run."""
+
+    from core.lineage import PipelineManifest
+
+    resolved: dict = dict(metrics or {})
+    if isinstance(result, dict) and not resolved:
+        resolved = dict(result)
+        result = None
+    if result is not None and not resolved:
+        module_result = getattr(result, "module_result", None)
+        resolved = dict(getattr(module_result, "metrics", {}) or {})
+    mastering = dict(resolved.get("mastering") or {})
+    raw_metrics = dict(resolved.get("raw") or {})
+    enhanced_metrics = dict(resolved.get("enhanced") or {})
+
+    snr_delta = None
+    if raw_metrics.get("snr_db") is not None and enhanced_metrics.get("snr_db") is not None:
+        snr_delta = float(enhanced_metrics["snr_db"]) - float(raw_metrics["snr_db"])
+    elif mastering.get("snr_gain_db") is not None:
+        snr_delta = _optional_float(mastering.get("snr_gain_db"))
+
+    lufs_before = _optional_float(
+        mastering.get("input_lufs", resolved.get("lufs_before", raw_metrics.get("lufs_est")))
+    )
+    lufs_after = _optional_float(
+        mastering.get("output_lufs", resolved.get("lufs_after", enhanced_metrics.get("lufs_est")))
+    )
+    resolved_sha = str(
+        input_sha256
+        or resolved.get("input_sha256")
+        or mastering.get("input_sha256")
+        or ""
+    )
+    if not resolved_sha and result is not None and getattr(result, "transformed_audio", None) is not None:
+        resolved_sha = hashlib.sha256(
+            np.ascontiguousarray(result.transformed_audio, dtype=np.float32).tobytes()
+        ).hexdigest()
+    target_lufs = _optional_float(mastering.get("target_lufs", -16.0))
+    true_peak_ceiling = _optional_float(
+        mastering.get("target_true_peak_dbtp", mastering.get("true_peak_dbtp_ceiling", -1.0))
+    )
+    enable_vad_gate = bool(mastering.get("enable_vad_gate", True))
+    resolved_rate = sample_rate or resolved.get("output_sample_rate") or getattr(result, "sample_rate", None)
+    snippet = (
+        "from modules.voice.pipeline_voice import enhance_voice\n"
+        "result = enhance_voice(audio, sample_rate, "
+        f"target_lufs={target_lufs!r}, true_peak_dbtp={true_peak_ceiling!r}, "
+        f"enable_vad_gate={enable_vad_gate!r})"
+    )
+    return PipelineManifest(
+        modality="voice",
+        input_sha256=resolved_sha,
+        parameters={
+            "model": str(resolved.get("model") or "MossFormer2_SE_48K"),
+            "target_lufs": target_lufs,
+            "true_peak_dbtp": true_peak_ceiling,
+            "enable_vad_gate": enable_vad_gate,
+            "sample_rate": int(resolved_rate) if resolved_rate else None,
+        },
+        quality_delta={
+            "snr_delta_db": snr_delta,
+            "lufs_before": lufs_before,
+            "lufs_after": lufs_after,
+            "true_peak_dbtp": _optional_float(mastering.get("output_true_peak_dbtp")),
+            "vad_speech_ratio": _optional_float(mastering.get("vad_speech_ratio")),
+        },
+        reproducible_snippet=snippet,
     )
 
 

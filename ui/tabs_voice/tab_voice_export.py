@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import TYPE_CHECKING
 
+import numpy as np
 import streamlit as st
+
+from core.lineage import PipelineManifest
 
 from modules.voice.audio_loader import (
     encode_flac_bytes,
@@ -19,6 +23,90 @@ from ui.utils_ux import render_tab_guidance_header
 
 if TYPE_CHECKING:
     from modules.voice.pipeline_voice import VoiceTransformResult
+
+
+def _voice_lineage_manifest(result: VoiceTransformResult, source_name: str = "") -> PipelineManifest:
+    """PipelineManifest for this voice run: input hash, model, mastering, deltas."""
+
+    metrics = {}
+    if getattr(result, "module_result", None) is not None:
+        metrics = dict(result.module_result.metrics or {})
+    mastering = dict(metrics.get("mastering") or {})
+    raw = dict(metrics.get("raw") or {})
+    enhanced = dict(metrics.get("enhanced") or {})
+
+    input_sha256 = str(metrics.get("input_sha256") or mastering.get("input_sha256") or "")
+    if not input_sha256:
+        try:
+            fingerprint = st.session_state.get("voice_source_fingerprint")
+        except Exception:
+            fingerprint = None
+        if isinstance(fingerprint, str) and len(fingerprint) == 64:
+            input_sha256 = fingerprint
+    if not input_sha256 and getattr(result, "transformed_audio", None) is not None:
+        input_sha256 = hashlib.sha256(
+            np.ascontiguousarray(result.transformed_audio, dtype=np.float32).tobytes()
+        ).hexdigest()
+
+    if raw.get("snr_db") is not None and enhanced.get("snr_db") is not None:
+        snr_delta_db = float(enhanced["snr_db"]) - float(raw["snr_db"])
+    elif mastering.get("snr_gain_db") is not None:
+        snr_delta_db = float(mastering["snr_gain_db"])
+    else:
+        snr_delta_db = 0.0
+
+    target_lufs = mastering.get("target_lufs", -16.0)
+    true_peak_dbtp = mastering.get("target_true_peak_dbtp", -1.0)
+    enable_vad_gate = bool(mastering.get("enable_vad_gate", True))
+    snippet = (
+        "from modules.voice.pipeline_voice import enhance_voice\n"
+        "result = enhance_voice(audio, sample_rate, "
+        f"target_lufs={target_lufs!r}, true_peak_dbtp={true_peak_dbtp!r}, "
+        f"enable_vad_gate={enable_vad_gate!r})"
+    )
+    return PipelineManifest(
+        modality="voice",
+        input_sha256=input_sha256,
+        parameters={
+            "model": str(metrics.get("model") or "MossFormer2_SE_48K"),
+            "target_lufs": target_lufs,
+            "true_peak_dbtp": true_peak_dbtp,
+            "enable_vad_gate": enable_vad_gate,
+            "sample_rate": int(result.sample_rate) if getattr(result, "sample_rate", None) else None,
+            "source_name": str(source_name or ""),
+        },
+        quality_delta={
+            "snr_delta_db": snr_delta_db,
+            "lufs_before": mastering.get("input_lufs", metrics.get("lufs_before", raw.get("lufs_est"))),
+            "lufs_after": mastering.get("output_lufs", metrics.get("lufs_after", enhanced.get("lufs_est"))),
+            "true_peak_dbtp": mastering.get("output_true_peak_dbtp"),
+            "vad_speech_ratio": mastering.get("vad_speech_ratio"),
+        },
+        reproducible_snippet=snippet,
+    )
+
+
+def _render_voice_lineage_download(result: VoiceTransformResult, source_name: str) -> None:
+    """One-click PipelineManifest (.json) lineage export for the active voice run."""
+
+    try:
+        manifest = _voice_lineage_manifest(result, source_name)
+        quality = manifest.quality_delta
+        st.caption(
+            "Lineage quality delta — "
+            f"SNR Δ {float(quality.get('snr_delta_db') or 0.0):+.2f} dB | "
+            f"LUFS {quality.get('lufs_before')} → {quality.get('lufs_after')}"
+        )
+        st.download_button(
+            "Download Voice Lineage (.json)",
+            data=manifest.to_json().encode("utf-8"),
+            file_name="voice_lineage_manifest.json",
+            mime="application/json",
+            width="stretch",
+            key="voice_download_lineage",
+        )
+    except Exception as exc:
+        st.warning(f"Voice lineage manifest unavailable: {exc}")
 
 
 def render_tab_voice_export(result: VoiceTransformResult | None, source_name: str) -> None:
@@ -49,6 +137,7 @@ def render_tab_voice_export(result: VoiceTransformResult | None, source_name: st
         help="Keep the native 48 kHz master unless you need a different delivery rate.",
     )
     audio = result.transformed_audio
+    _render_voice_lineage_download(result, source_name)
     try:
         if target_rate != result.sample_rate:
             audio = resample_audio(audio, result.sample_rate, target_rate)

@@ -137,9 +137,13 @@ def test_enhance_voice_mastering_preserves_rate_and_shape(tmp_path, monkeypatch)
     assert np.all(np.isfinite(result.transformed_audio))
     assert calculate_true_peak_dbfs(result.transformed_audio, 48_000) <= -0.9
     mastering = result.module_result.metrics["mastering"]
-    assert mastering["highpass_hz"] == 80.0
+    assert mastering["highpass_hz"] == 75.0
     assert mastering["target_lufs"] == -16.0
     assert mastering["target_peak_dbfs"] == -1.0
+    assert mastering["target_true_peak_dbtp"] == -1.0
+    assert mastering["output_true_peak_dbtp"] <= -1.0
+    assert result.module_result.metrics["lufs_after"] == mastering["output_lufs"]
+    assert result.module_result.metrics["vad_speech_ratio"] == mastering["vad_speech_ratio"]
 
 
 def test_enhance_voice_preserve_format_keeps_stereo_layout(tmp_path, monkeypatch):

@@ -5,10 +5,10 @@ from __future__ import annotations
 from typing import Any, Dict
 
 import numpy as np
-from scipy.signal import istft, stft
+from scipy.signal import istft, sosfilt, stft
 
 from modules.voice.audio_loader import downmix_to_mono, resample_audio
-from modules.voice.booster import calculate_true_peak_dbfs, estimate_integrated_lufs
+from modules.voice.booster import _samples_channels, calculate_true_peak_dbfs, estimate_integrated_lufs
 
 
 _EPSILON = 1e-10
@@ -132,6 +132,69 @@ def _stoi_surrogate(reference: np.ndarray, degraded: np.ndarray) -> float:
     return float(np.clip((correlation + 1.0) / 2.0, 0.0, 1.0))
 
 
+def measure_integrated_lufs(audio: np.ndarray, sample_rate: int) -> float:
+    """Integrated LUFS per ITU-R BS.1770-4: K-weighting + gated 400 ms blocks.
+
+    Pure NumPy/SciPy: pre-filter shelf and RLB high-pass, 400 ms blocks at a
+    100 ms hop, a -70 LKFS absolute gate and a -10 LU relative gate.  Short
+    clips below one block use a single partial block.  Digital silence (or
+    material under the absolute gate) returns the -120 dBFS sentinel used by
+    :func:`modules.voice.booster.estimate_integrated_lufs`.
+    """
+
+    if not np.isfinite(sample_rate) or float(sample_rate) <= 0:
+        raise ValueError("sample_rate must be positive.")
+    sr = int(sample_rate)
+    samples, _ = _samples_channels(audio, None)
+    if not samples.size or not np.any(samples):
+        return -120.0
+
+    # BS.1770 K-weighting (applied to the meter only, never to the waveform):
+    # stage 1 is the high-shelf pre-filter, stage 2 the RLB high-pass.
+    k = np.tan(np.pi * min(1681.974450955533 / sr, 0.45))
+    q = 0.7071752369554196
+    vh = 10.0 ** (3.999843853973347 / 20.0)
+    vb = vh ** 0.4996667741545416
+    a = 1.0 + k / q + k * k
+    shelf = [
+        (vh + vb * k / q + k * k) / a,
+        2 * (k * k - vh) / a,
+        (vh - vb * k / q + k * k) / a,
+        1,
+        2 * (k * k - 1) / a,
+        (1 - k / q + k * k) / a,
+    ]
+    k = np.tan(np.pi * min(38.13547087602444 / sr, 0.45))
+    q = 0.5003270373238773
+    a = 1.0 + k / q + k * k
+    sos = np.array(
+        [shelf, [1, -2, 1, 1, 2 * (k * k - 1) / a, (1 - k / q + k * k) / a]]
+    )
+    weighted = sosfilt(sos, samples, axis=0)
+    # Sum channel powers (not channel waveforms): polarity cannot cancel loudness.
+    power = np.einsum("ij,ij->i", weighted, weighted, dtype=np.float64)
+    del weighted
+
+    block = min(power.size, max(1, round(0.4 * sr)))
+    if power.size <= block:
+        block_means = np.array([float(power.mean())])
+    else:
+        hop = max(1, round(0.1 * sr))
+        cumulative = np.concatenate(([0.0], np.cumsum(power, dtype=np.float64)))
+        starts = np.arange(0, power.size - block + 1, hop)
+        block_means = (cumulative[starts + block] - cumulative[starts]) / float(block)
+    del power
+
+    absolute_gate = 10.0 ** ((-70.0 + 0.691) / 10.0)
+    gated = block_means[block_means > absolute_gate]
+    if not gated.size:
+        return -120.0
+    gated = gated[gated > 0.1 * gated.mean()]
+    if not gated.size:
+        return -120.0
+    return float(-0.691 + 10.0 * np.log10(gated.mean()))
+
+
 def evaluate_audio_telemetry(
     audio_signal: np.ndarray,
     sample_rate: int = 16_000,
@@ -181,6 +244,7 @@ def evaluate_audio_telemetry(
         if peak_amplitude > 0
         else 0.0
     )
+    integrated_lufs = round(float(measure_integrated_lufs(audio, sample_rate)), 4)
     return {
         "snr_db": round(float(snr_db), 4),
         "si_sdr_db": round(float(si_sdr_db), 4),
@@ -194,7 +258,9 @@ def evaluate_audio_telemetry(
         "peak_amplitude": peak_amplitude,
         "true_peak_dbfs": calculate_true_peak_dbfs(audio, sample_rate),
         "rms_dbfs": round(rms_dbfs, 4),
-        "lufs_est": round(estimate_integrated_lufs(audio, sample_rate), 4),
+        "lufs_est": integrated_lufs,
+        "integrated_lufs": integrated_lufs,
+        "lufs": integrated_lufs,
         "crest_factor_db": round(crest_factor_db, 4),
         "duration_seconds": float(audio.size / sample_rate),
         "sample_rate": sample_rate,

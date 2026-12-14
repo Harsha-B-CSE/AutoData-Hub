@@ -21,6 +21,7 @@ from modules.image.neural_restoration import (
     run_neural_restoration,
 )
 from modules.image.pipeline_image import bind_image_buffer
+from modules.image.profiler import assess_image_quality
 from ui.tabs_image.common import bgr_to_display, make_ui_proxy_image
 from ui.theme import badge
 from ui.utils_ux import render_tab_guidance_header
@@ -28,6 +29,14 @@ from ui.utils_ux import render_tab_guidance_header
 
 TIER_CLASSICAL = "⚡ Tier-1: Classical Fast Filters (OpenCV)"
 TIER_NEURAL = "🚀 Tier-2: SOTA Deep Learning Models (ONNX/PyTorch)"
+
+
+def _rerun_full_app() -> None:
+    """Refresh sibling tabs (Focus, Color, Export) after committing pixels."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:  # Older Streamlit builds without scoped reruns.
+        st.rerun()
 
 
 def _apply_classical_restoration(image, settings: dict):
@@ -81,6 +90,37 @@ def _format_hardware_status_badge(
     )
 
 
+@st.fragment
+def _render_auto_iqa_diagnostics(image_bgr) -> dict:
+    """Compact Auto-IQA badge bar, isolated in a fragment rerun boundary."""
+    try:
+        iqa = assess_image_quality(image_bgr)
+    except Exception as exc:
+        st.warning(f"Auto-IQA diagnostics unavailable: {exc}")
+        return {}
+    badge1, badge2, badge3, badge4 = st.columns(4)
+    badge1.metric(
+        "Noise σ",
+        f"{float(iqa['noise_sigma']):.2f}",
+        "noisy" if iqa["is_noisy"] else "clean",
+    )
+    badge2.metric(
+        "Sharpness",
+        f"{float(iqa['blur_score']):.4f}",
+        "blurry" if iqa["is_blurry"] else "sharp",
+    )
+    badge3.metric(
+        "Exposure",
+        str(iqa["exposure_status"]),
+        f"mean luma {float(iqa['mean_luma']):.0f}",
+    )
+    badge4.metric(
+        "Dynamic Stage Order",
+        " → ".join(iqa.get("recommended_stage_order", [])) or "—",
+    )
+    return iqa
+
+
 def render_tab_restoration(uploaded_file) -> None:
     """Render classical and optional ONNX restoration controls."""
     render_tab_guidance_header(
@@ -106,6 +146,8 @@ def render_tab_restoration(uploaded_file) -> None:
             "ℹ️ Active Engine: **Tier-1 Classical Fallback (OpenCV LAB CLAHE + Bilateral)** — "
             "Pre-fetch weights via `python utils/setup_models.py --vision` for SOTA Neural mode."
         )
+
+    _render_auto_iqa_diagnostics(original)
 
     tier = st.radio(
         "Processing Tier",
@@ -437,12 +479,31 @@ def render_tab_restoration(uploaded_file) -> None:
                     "device": settings.get("device"),
                     "blend_alpha": settings.get("blend_alpha"),
                 }
+                try:
+                    iqa_profile = assess_image_quality(original)
+                    metadata["iqa_profile"] = iqa_profile
+                    metadata["recommended_stage_order"] = list(
+                        iqa_profile.get("recommended_stage_order", [])
+                    )
+                    if tier == TIER_NEURAL:
+                        metadata["executed_stage_order"] = ["neural_restore"]
+                    else:
+                        executed_stages = []
+                        if settings.get("denoise_method") not in (None, "None"):
+                            executed_stages.append("denoise")
+                        if settings.get("apply_clahe"):
+                            executed_stages.append("clahe_tone")
+                        metadata["executed_stage_order"] = executed_stages
+                except Exception:
+                    pass
                 buffer = buffer.with_restoration(processed, metadata)
                 bind_image_buffer(st.session_state, buffer)
                 del result_metadata
                 del processed
                 release_cuda_workspace()
                 st.session_state.pop("image_restoration_notice", None)
+                # Color/Export/Sharpness must see the committed restoration.
+                _rerun_full_app()
         except MemoryError as exc:
             # Release cached sessions and unused CUDA pools before the next attempt.
             release_vision_memory(vision_context)

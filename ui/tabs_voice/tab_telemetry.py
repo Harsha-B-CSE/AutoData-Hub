@@ -116,6 +116,28 @@ def _cached_spectral_diagnostics(
     return rows
 
 
+def _mastering_telemetry(metrics: dict) -> dict:
+    """Normalize broadcast-mastering telemetry for display (legacy-safe)."""
+
+    mastering = metrics.get("mastering") if isinstance(metrics.get("mastering"), dict) else {}
+    raw = metrics.get("raw") if isinstance(metrics.get("raw"), dict) else {}
+    enhanced = metrics.get("enhanced") if isinstance(metrics.get("enhanced"), dict) else {}
+    ratio = mastering.get("vad_speech_ratio", metrics.get("vad_speech_ratio"))
+    ratio_pct = None
+    if ratio is not None:
+        ratio_value = float(ratio)
+        ratio_pct = ratio_value * 100.0 if ratio_value <= 1.0 else ratio_value
+    return {
+        "lufs_before": mastering.get("input_lufs", metrics.get("lufs_before", raw.get("lufs_est"))),
+        "lufs_after": mastering.get("output_lufs", metrics.get("lufs_after", enhanced.get("lufs_est"))),
+        "true_peak_dbtp": mastering.get(
+            "output_true_peak_dbtp", metrics.get("true_peak_dbtp", enhanced.get("true_peak_dbfs"))
+        ),
+        "vad_speech_ratio": ratio,
+        "speech_activity_ratio_pct": ratio_pct,
+    }
+
+
 def render_tab_telemetry(loaded: LoadedAudio, result: VoiceTransformResult | None) -> None:
     render_tab_guidance_header(
         title="Voice Telemetry",
@@ -150,6 +172,27 @@ def render_tab_telemetry(loaded: LoadedAudio, result: VoiceTransformResult | Non
             f"Measured interval: {start:.2f} to {end:.2f} s. "
             "SNR and SI-SDR use an estimated clean reference, not a separate clean recording. "
             "They are not model quality scores."
+        )
+        broadcast = _mastering_telemetry(metrics)
+
+        def _fmt(value, suffix=""):
+            return "—" if value is None else f"{float(value):.2f}{suffix}"
+
+        st.markdown("**Broadcast mastering**")
+        before_col, after_col, peak_col, speech_col = st.columns(4)
+        before_col.metric("Loudness Before (LUFS)", _fmt(broadcast["lufs_before"]))
+        after_col.metric("Loudness After (LUFS)", _fmt(broadcast["lufs_after"]))
+        peak_col.metric("True Peak (dBTP)", _fmt(broadcast["true_peak_dbtp"]))
+        speech_value = broadcast["speech_activity_ratio_pct"]
+        speech_col.metric(
+            "Speech Activity Ratio (%)",
+            "—" if speech_value is None else f"{float(speech_value):.1f} %",
+        )
+        st.caption(
+            f"Loudness Before → After: {_fmt(broadcast['lufs_before'], ' LUFS')} → "
+            f"{_fmt(broadcast['lufs_after'], ' LUFS')} · "
+            f"True Peak: {_fmt(broadcast['true_peak_dbtp'], ' dBTP')} · "
+            f"Speech Activity Ratio: {_fmt(speech_value, ' %')}"
         )
         with st.expander("Processing details"):
             st.json({"mastering": metrics["mastering"], "steps": result.step_queue})

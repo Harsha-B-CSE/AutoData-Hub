@@ -336,6 +336,11 @@ def test_ui_warns_on_partial_sampling_and_drops_stale_result(monkeypatch, tmp_pa
     from ui.tabs_video import main_layout
 
     monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "224")
+    monkeypatch.setenv("VIDEO_CUDA_MEMORY_BUDGET_MIB", "224")
+    monkeypatch.setattr(main_layout.ModelRegistry, "resolve_tier", lambda _: main_layout.ExecutionTier.CLASSICAL_FALLBACK)
+    monkeypatch.setattr(main_layout, "get_video_max_keyframes", lambda: 120)
+    monkeypatch.setattr("modules.video.keyframe_extractor.get_video_max_keyframes", lambda: 120)
     monkeypatch.setattr(main_layout, "process_video_pipeline", partial(process_video_pipeline, max_keyframes=1))
     app = AppTest.from_string(
         "import streamlit as st\nfrom ui.tabs_video.main_layout import render_video_app\n"
@@ -429,6 +434,8 @@ def test_gpu_primary_device_used_when_cuda_available(monkeypatch, clip):
         lambda: _fake_hardware_ctx(True),
     )
     monkeypatch.setenv("PREFER_GPU", "true")
+    monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "224")
+    monkeypatch.setenv("VIDEO_CUDA_MEMORY_BUDGET_MIB", "224")
     result = process_video_pipeline(clip, processing_tier="tier1")
     assert result.module_result.metrics["device_used"] == "cuda"
     assert result.module_result.metrics["budget_mib"] == 224.0

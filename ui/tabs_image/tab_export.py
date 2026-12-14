@@ -39,6 +39,35 @@ def _export_name(source_name: str, extension: str) -> str:
     return path.with_suffix(extension).as_posix()
 
 
+def _render_image_lineage_download(buffer) -> None:
+    """One-click PipelineManifest (.json) lineage export for the active image."""
+    try:
+        from modules.image.pipeline_image import build_image_lineage_manifest
+
+        manifest = build_image_lineage_manifest(
+            buffer.raw_bgr,
+            buffer.get_final_output(),
+            buffer.metadata,
+        )
+        payload = manifest.to_dict()
+        quality = payload.get("quality_delta", {})
+        st.caption(
+            "Lineage quality delta — "
+            f"sharpness Δ {quality.get('sharpness_delta', 0.0):+.4f} | "
+            f"dynamic range Δ {quality.get('dynamic_range_delta', 0.0):+.2f}"
+        )
+        st.download_button(
+            "Download Image Lineage (.json)",
+            data=manifest.to_json().encode("utf-8"),
+            file_name="image_lineage_manifest.json",
+            mime="application/json",
+            width="stretch",
+            key="image_download_lineage",
+        )
+    except Exception as exc:
+        st.warning(f"Image lineage manifest unavailable: {exc}")
+
+
 def render_tab_export(uploaded_file) -> None:
     """Resize the processed image and provide individual or ZIP downloads."""
     render_tab_guidance_header(
@@ -220,6 +249,8 @@ def render_tab_export(uploaded_file) -> None:
             width="stretch",
             key="image_download_processed",
         )
+
+    _render_image_lineage_download(buffer)
 
     source_items = st.session_state.get("image_source_items", [])
     if len(source_items) > 1 and st.button(

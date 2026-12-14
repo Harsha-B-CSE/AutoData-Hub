@@ -23,9 +23,10 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import warnings
 
+import gc
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.linear_model import BayesianRidge
@@ -37,9 +38,64 @@ from core.schema_inference import ExecutionStatus, TransformationAction, Transfo
 from modules.imputation.categorical_imputer import CategoricalClassifierImputer
 
 
+# ---------------------------------------------------------------------------
+# Memory / CV safety bounds
+# ---------------------------------------------------------------------------
+
+MAX_CV_ROWS = 1500              # cap rows used in auto_cv CV-RMSE benchmarking
+MAX_FULL_KNN_ROWS = 2500        # fit KNN directly only up to this many rows
+KNN_SUBSAMPLE_ROWS = 2500       # KNN fit subsample for larger tables
+KNN_CHUNK_SIZE = 2000           # KNN transform chunk size (bounds distance matrix)
+MAX_NEAREST_FEATURES = 25       # MICE n_nearest_features cap
+SKEW_THRESHOLD = 1.5            # |skew| above this routes to HGB hybrid branch
+KS_FLAG_THRESHOLD = 0.15        # KS statistic above this flags a column
+VARIANCE_SHRINKAGE_THRESHOLD = 0.25  # >25% variance loss flags a column
+LOW_CARDINALITY_MAX_UNIQUE = 10  # numeric columns at/below this are ordinal
+
+
+#: Canonical missing-value sentinels normalized to ``np.nan`` before any
+#: missingness count or imputation decision is made. Values are compared
+#: case-insensitively after stripping surrounding whitespace.
+MISSING_TOKENS = frozenset({"", "na", "n/a", "null", "none", "nan", "?"})
+
+
+def normalize_missing_tokens(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """Return a copy of *df* with common string missing sentinels set to ``np.nan``.
+
+    String columns frequently arrive with ``"NA"``, ``""``, ``"None"``, or
+    ``"?"`` placeholders instead of real nulls. Pandas ``isna()`` does not
+    treat those values as missing, so every downstream missingness count and
+    imputation guard would silently skip them. Normalizing first guarantees
+    the canonical ``v2_imputed`` version is built from an accurate missingness
+    mask. The input frame is never mutated.
+    """
+    if df is None:
+        return None
+    if df.empty or len(df.columns) == 0:
+        return df.copy(deep=True)
+
+    clean_df = df.copy(deep=True)
+    for column in clean_df.columns:
+        series = clean_df[column]
+        if not (
+            pd.api.types.is_object_dtype(series)
+            or pd.api.types.is_string_dtype(series)
+            or isinstance(series.dtype, pd.CategoricalDtype)
+        ):
+            continue
+        # ``astype(str)`` turns real NaN into "nan"; exclude those cells so a
+        # genuine null is never counted twice or converted unnecessarily.
+        normalized = series.astype(str).str.strip().str.lower()
+        token_mask = series.notna() & normalized.isin(MISSING_TOKENS)
+        if bool(token_mask.any()):
+            clean_df[column] = series.mask(token_mask, np.nan)
+    return clean_df
+
+
 class ImputationStrategy(str, Enum):
     """Supported imputation algorithm strategies."""
     AUTO_CV = "auto_cv"            # Dynamic Cross-Validation RMSE selection
+    HYBRID_AUTO = "hybrid_auto"    # Per-column hybrid routing (skew/symmetric/categorical)
     KNN = "knn"                    # K-Nearest Neighbors
     MICE_RIDGE = "mice_ridge"      # Iterative MICE with Bayesian Ridge
     MICE_RF = "mice_rf"            # Iterative MICE with Random Forest
@@ -68,6 +124,159 @@ class BenchmarkResult:
         }
 
 
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if np.isfinite(result) else default
+
+
+def classify_hybrid_column(series: pd.Series) -> Dict[str, Any]:
+    """Classify one column for ``hybrid_auto`` per-column routing.
+
+    Returns ``{"route", "skew", "n_unique"}`` where route is one of
+    ``categorical_classifier`` (non-numeric / low-cardinality ordinal),
+    ``hist_gradient_boosting`` (heavy-tailed numeric, ``|skew| > 1.5``), or
+    ``mice_ridge_bounded`` (symmetric bounded continuous numeric).
+    """
+    if series is None or pd.api.types.is_bool_dtype(series) or not pd.api.types.is_numeric_dtype(series):
+        n_unique = 0 if series is None else int(series.dropna().nunique())
+        return {"route": "categorical_classifier", "skew": 0.0, "n_unique": n_unique}
+
+    observed = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+    n_unique = int(observed.nunique()) if len(observed) else 0
+    if len(observed) == 0 or n_unique <= LOW_CARDINALITY_MAX_UNIQUE:
+        return {"route": "categorical_classifier", "skew": 0.0, "n_unique": n_unique}
+
+    skew_value = _finite_float(observed.skew()) if len(observed) >= 3 else 0.0
+    route = (
+        "hist_gradient_boosting"
+        if abs(skew_value) > SKEW_THRESHOLD
+        else "mice_ridge_bounded"
+    )
+    return {"route": route, "skew": round(skew_value, 6), "n_unique": n_unique}
+
+
+def evaluate_distribution_fidelity(
+    original_df: Optional[pd.DataFrame],
+    imputed_df: Optional[pd.DataFrame],
+    columns: Optional[Sequence[Any]] = None,
+    ks_threshold: float = KS_FLAG_THRESHOLD,
+    variance_shrinkage_threshold: float = VARIANCE_SHRINKAGE_THRESHOLD,
+) -> Dict[str, Any]:
+    """Distribution Preservation Gate: KS + Wasserstein vs. observed values.
+
+    For every imputed numeric column, compares observed non-null values in
+    ``original_df`` against the final imputed column in ``imputed_df`` using
+    the two-sample Kolmogorov-Smirnov statistic and the normalized
+    Wasserstein distance. A column is flagged when ``ks_stat > 0.15`` or its
+    variance shrank by more than 25% (mean-collapse signature).
+    """
+    empty: Dict[str, Any] = {
+        "mean_ks_stat": 0.0,
+        "max_ks_stat": 0.0,
+        "mean_normalized_wasserstein": 0.0,
+        "mean_wasserstein_normalized": 0.0,
+        "max_normalized_wasserstein": 0.0,
+        "flagged_columns": [],
+        "columns": {},
+        "per_column": {},
+        "n_columns_evaluated": 0,
+    }
+    if original_df is None or imputed_df is None:
+        return empty
+
+    if columns is None:
+        candidate_cols = [
+            column
+            for column in original_df.columns
+            if column in imputed_df.columns and bool(original_df[column].isna().any())
+        ]
+    else:
+        candidate_cols = [column for column in columns if column in imputed_df.columns and column in original_df.columns]
+
+    try:
+        from scipy.stats import ks_2samp, wasserstein_distance
+    except Exception:
+        return empty
+
+    per_column: Dict[str, Any] = {}
+    flagged_columns: List[str] = []
+    ks_values: List[float] = []
+    wasserstein_values: List[float] = []
+
+    for column in candidate_cols:
+        if not pd.api.types.is_numeric_dtype(original_df[column]) or pd.api.types.is_bool_dtype(original_df[column]):
+            continue
+        observed = pd.to_numeric(original_df[column], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+        if len(observed) == 0:
+            continue
+        final = pd.to_numeric(imputed_df[column], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna().to_numpy(dtype=float)
+
+        observed_variance = float(np.var(observed, ddof=1)) if len(observed) > 1 else 0.0
+        observed_std = float(np.std(observed, ddof=1)) if len(observed) > 1 else 0.0
+
+        if len(final) == 0:
+            ks_stat, ks_pvalue = 1.0, 0.0
+            wasserstein = observed_std
+            normalized_wasserstein = 1.0
+            final_variance = 0.0
+        else:
+            ks_result = ks_2samp(observed, final)
+            ks_stat = _finite_float(ks_result.statistic)
+            ks_pvalue = _finite_float(ks_result.pvalue)
+            wasserstein = _finite_float(wasserstein_distance(observed, final))
+            normalized_wasserstein = wasserstein / observed_std if observed_std > 0 else (0.0 if wasserstein == 0.0 else wasserstein)
+            final_variance = float(np.var(final, ddof=1)) if len(final) > 1 else 0.0
+
+        variance_shrinkage = (
+            (observed_variance - final_variance) / observed_variance
+            if observed_variance > 0
+            else 0.0
+        )
+        reasons: List[str] = []
+        if ks_stat > ks_threshold:
+            reasons.append(f"ks_stat {ks_stat:.4f} > {ks_threshold}")
+        if variance_shrinkage > variance_shrinkage_threshold:
+            reasons.append(
+                f"variance_shrinkage {variance_shrinkage:.4f} > {variance_shrinkage_threshold}"
+            )
+        is_flagged = bool(reasons)
+        if is_flagged:
+            flagged_columns.append(str(column))
+
+        ks_values.append(ks_stat)
+        wasserstein_values.append(_finite_float(normalized_wasserstein))
+        per_column[str(column)] = {
+            "ks_stat": round(ks_stat, 6),
+            "ks_pvalue": round(ks_pvalue, 6),
+            "wasserstein": round(_finite_float(wasserstein), 6),
+            "normalized_wasserstein": round(_finite_float(normalized_wasserstein), 6),
+            "observed_variance": round(_finite_float(observed_variance), 6),
+            "final_variance": round(_finite_float(final_variance), 6),
+            "variance_shrinkage": round(_finite_float(variance_shrinkage), 6),
+            "flagged": is_flagged,
+            "reasons": reasons,
+        }
+
+    mean_ks = float(np.mean(ks_values)) if ks_values else 0.0
+    max_ks = float(np.max(ks_values)) if ks_values else 0.0
+    mean_wass = float(np.mean(wasserstein_values)) if wasserstein_values else 0.0
+    max_wass = float(np.max(wasserstein_values)) if wasserstein_values else 0.0
+    return {
+        "mean_ks_stat": round(mean_ks, 6),
+        "max_ks_stat": round(max_ks, 6),
+        "mean_normalized_wasserstein": round(mean_wass, 6),
+        "mean_wasserstein_normalized": round(mean_wass, 6),
+        "max_normalized_wasserstein": round(max_wass, 6),
+        "flagged_columns": flagged_columns,
+        "columns": per_column,
+        "per_column": per_column,
+        "n_columns_evaluated": len(per_column),
+    }
+
+
 class MissingValueImputer:
     """
     Automated multi-model missing value reconstruction engine.
@@ -90,6 +299,27 @@ class MissingValueImputer:
         self.high_missing_threshold = high_missing_threshold
         self.drop_high_missing = drop_high_missing
         self.random_state = random_state
+
+    def evaluate_distribution_fidelity(
+        self,
+        original_df: Optional[pd.DataFrame],
+        imputed_df: Optional[pd.DataFrame],
+        columns: Optional[Sequence[Any]] = None,
+        ks_threshold: float = KS_FLAG_THRESHOLD,
+        variance_shrinkage_threshold: float = VARIANCE_SHRINKAGE_THRESHOLD,
+    ) -> Dict[str, Any]:
+        """Instance alias for the module-level distribution fidelity gate."""
+        return evaluate_distribution_fidelity(
+            original_df,
+            imputed_df,
+            columns=columns,
+            ks_threshold=ks_threshold,
+            variance_shrinkage_threshold=variance_shrinkage_threshold,
+        )
+
+    def classify_hybrid_column(self, series: pd.Series) -> Dict[str, Any]:
+        """Instance alias for :func:`classify_hybrid_column`."""
+        return classify_hybrid_column(series)
 
     # -----------------------------------------------------------------------
     # Cross-Validation Benchmark & Optimal Selection
@@ -121,20 +351,40 @@ class MissingValueImputer:
 
         strategies = candidate_strategies or ["mean", "median", "knn", "mice_ridge"]
 
-        # Sample indices to artificially mask
-        rng = np.random.RandomState(self.random_state)
-        n_mask = max(2, int(len(non_null_indices) * test_ratio))
-        mask_indices = rng.choice(non_null_indices, size=n_mask, replace=False)
-        y_true = series.loc[mask_indices].to_numpy(dtype=float)
-
         # Prepare encoded numerical matrix for candidate models
         num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
         if target_col not in num_cols:
             num_cols.append(target_col)
 
         sub_df = df[num_cols].copy()
+        series = sub_df[target_col]
+
+        # Cap CV-RMSE benchmark sample size to bound the pairwise NxN distance matrix
+        if len(sub_df) > MAX_CV_ROWS:
+            cv_rng = np.random.RandomState(42)
+            keep_pos = cv_rng.choice(len(sub_df), size=MAX_CV_ROWS, replace=False)
+            sub_df = sub_df.iloc[keep_pos].copy()
+            series = sub_df[target_col]
+            non_null_mask = series.notna()
+            non_null_indices = sub_df[non_null_mask].index.to_numpy()
+            if len(non_null_indices) < 8:
+                return {"median": 0.0, "mean": 0.0}
+        else:
+            non_null_mask = series.notna()
+            non_null_indices = sub_df[non_null_mask].index.to_numpy()
+
+        # Sample indices to artificially mask
+        rng = np.random.RandomState(self.random_state)
+        n_mask = max(2, int(len(non_null_indices) * test_ratio))
+        mask_indices = rng.choice(non_null_indices, size=n_mask, replace=False)
+        y_true = series.loc[mask_indices].to_numpy(dtype=float)
         sub_df.loc[mask_indices, target_col] = np.nan
 
+        # Cast the working matrix to float32 to bound peak CV allocation
+        work = sub_df[num_cols].to_numpy(dtype=np.float32, na_value=np.nan)
+
+        t_idx = num_cols.index(target_col)
+        mask_pos = sub_df.index.get_indexer(mask_indices)
         rmse_scores: Dict[str, float] = {}
 
         for strat in strategies:
@@ -143,30 +393,30 @@ class MissingValueImputer:
                     warnings.simplefilter("ignore")
                     if strat == "mean":
                         imp = SimpleImputer(strategy="mean")
-                        pred = imp.fit_transform(sub_df[[target_col]])
-                        y_pred = pred[sub_df.index.get_indexer(mask_indices), 0]
+                        pred = imp.fit_transform(work[:, t_idx:t_idx + 1])
+                        y_pred = pred[mask_pos, 0]
 
                     elif strat == "median":
                         imp = SimpleImputer(strategy="median")
-                        pred = imp.fit_transform(sub_df[[target_col]])
-                        y_pred = pred[sub_df.index.get_indexer(mask_indices), 0]
+                        pred = imp.fit_transform(work[:, t_idx:t_idx + 1])
+                        y_pred = pred[mask_pos, 0]
 
                     elif strat == "knn":
-                        k = min(self.n_neighbors, max(1, len(sub_df) - 1))
+                        k = min(self.n_neighbors, max(1, len(work) - 1))
                         imp = KNNImputer(n_neighbors=k)
-                        pred_matrix = imp.fit_transform(sub_df)
-                        t_idx = num_cols.index(target_col)
-                        y_pred = pred_matrix[sub_df.index.get_indexer(mask_indices), t_idx]
+                        pred_matrix = imp.fit_transform(work)
+                        y_pred = pred_matrix[mask_pos, t_idx]
 
                     elif strat == "mice_ridge":
                         imp = IterativeImputer(
                             estimator=BayesianRidge(),
                             max_iter=min(self.mice_max_iter, 5),
                             random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
                         )
-                        pred_matrix = imp.fit_transform(sub_df)
-                        t_idx = num_cols.index(target_col)
-                        y_pred = pred_matrix[sub_df.index.get_indexer(mask_indices), t_idx]
+                        pred_matrix = imp.fit_transform(work)
+                        y_pred = pred_matrix[mask_pos, t_idx]
 
                     elif strat == "mice_rf":
                         rf = RandomForestRegressor(n_estimators=10, max_depth=6, random_state=self.random_state, n_jobs=1)
@@ -174,20 +424,43 @@ class MissingValueImputer:
                             estimator=rf,
                             max_iter=3,
                             random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
                         )
-                        pred_matrix = imp.fit_transform(sub_df)
-                        t_idx = num_cols.index(target_col)
-                        y_pred = pred_matrix[sub_df.index.get_indexer(mask_indices), t_idx]
+                        pred_matrix = imp.fit_transform(work)
+                        y_pred = pred_matrix[mask_pos, t_idx]
+
+                    elif strat in ("hybrid_auto", "hist_gradient_boosting"):
+                        hgb = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)
+                        imp = IterativeImputer(
+                            estimator=hgb,
+                            max_iter=3,
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
+                        )
+                        pred_matrix = imp.fit_transform(work)
+                        y_pred = pred_matrix[mask_pos, t_idx]
 
                     else:
+                        gc.collect()
                         continue
 
                     rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
                     rmse_scores[strat] = round(rmse, 4)
 
+            except MemoryError:
+                gc.collect()
+                warnings.warn(
+                    f"[IMPUTATION] {strat} CV benchmark hit MemoryError; falling back to cheaper estimators."
+                )
+                continue
+
             except Exception:
                 # If a complex model fails on small sample, skip it
                 pass
+
+            gc.collect()
 
         return rmse_scores
 
@@ -199,6 +472,9 @@ class MissingValueImputer:
         """
         Runs Cross-Validation benchmarks across all features exhibiting missing values.
         """
+        if df is None:
+            return {"scores": {}, "recommendations": {}}
+        df = normalize_missing_tokens(df)
         cols_to_test = target_cols or [c for c in df.columns if df[c].isna().sum() > 0]
         results: Dict[str, Dict[str, float]] = {}
         recommendations: Dict[str, str] = {}
@@ -216,6 +492,57 @@ class MissingValueImputer:
             "scores": results,
             "recommendations": recommendations,
         }
+
+    # -----------------------------------------------------------------------
+    # Memory-bounded KNN helper & OOM fallback
+    # -----------------------------------------------------------------------
+
+    def _knn_fit_transform(self, knn: KNNImputer, X: pd.DataFrame) -> np.ndarray:
+        """Fit KNN on a subsample and transform in row chunks to bound the distance matrix."""
+        X_arr = np.asarray(X, dtype=np.float32)
+        n_rows, n_cols = X_arr.shape
+        if n_rows <= MAX_FULL_KNN_ROWS:
+            return np.asarray(knn.fit_transform(X_arr), dtype=np.float64)
+        rng = np.random.RandomState(self.random_state)
+        sample_size = min(KNN_SUBSAMPLE_ROWS, n_rows)
+        sample_idx = rng.choice(n_rows, size=sample_size, replace=False)
+        knn.fit(X_arr[sample_idx])
+        out = np.empty((n_rows, n_cols), dtype=np.float64)
+        for start in range(0, n_rows, KNN_CHUNK_SIZE):
+            end = min(start + KNN_CHUNK_SIZE, n_rows)
+            out[start:end] = knn.transform(X_arr[start:end])
+        return out
+
+    def _median_fill_columns(
+        self,
+        encoded_df: pd.DataFrame,
+        clean_df: pd.DataFrame,
+        cols: List[str],
+        step_id: int,
+        actions: List[TransformationAction],
+        audit_log: List[str],
+    ) -> int:
+        """Fallback imputation with median/SimpleImputer for OOM-affected columns."""
+        for col in cols:
+            observed_values = clean_df[col].dropna()
+            stat_val = 0.0 if observed_values.empty else float(observed_values.median())
+            encoded_df[col] = encoded_df[col].fillna(stat_val)
+            code_snippet = f"df[{col!r}] = df[{col!r}].fillna(df[{col!r}].median())"
+            actions.append(
+                TransformationAction(
+                    step_id=step_id,
+                    module="imputation",
+                    action_type="impute_median_oom_fallback",
+                    target_columns=[col],
+                    parameters={"strategy": "median", "fill_value": round(stat_val, 4)},
+                    code_snippet=code_snippet,
+                )
+            )
+            audit_log.append(
+                f"[IMPUTATION] Imputed column '{col}' using median (OOM fallback) ({round(stat_val, 4)})."
+            )
+            step_id += 1
+        return step_id
 
     # -----------------------------------------------------------------------
     # Main Imputation Transformation Pipeline
@@ -238,7 +565,7 @@ class MissingValueImputer:
         df : pd.DataFrame
             Sanitized dataset from Module 4 (Privacy Firewall).
         strategy : Optional[Union[str, ImputationStrategy]]
-            Global strategy override ('auto_cv', 'knn', 'mice_ridge', 'mice_rf', 'median', 'mean').
+            Global strategy override ('auto_cv', 'hybrid_auto', 'knn', 'mice_ridge', 'mice_rf', 'median', 'mean').
         column_strategies : Optional[Dict[str, str]]
             Per-column imputer assignments.
         add_mnar_indicators : bool
@@ -257,6 +584,9 @@ class MissingValueImputer:
         if df is None:
             return TransformResult.failure("Cannot impute None DataFrame.")
 
+        # Treat string missing tokens ("NA", "", "None", "?") as real nulls
+        # before computing any missingness counts or selecting strategies.
+        df = normalize_missing_tokens(df)
         pre_duplicate_count = int(df.duplicated().sum())
 
         def duplicate_metadata(output_df: pd.DataFrame) -> Dict[str, int]:
@@ -284,6 +614,20 @@ class MissingValueImputer:
             )
 
         row_count = len(clean_df)
+        total_missing = int(clean_df.isna().sum().sum())
+        if total_missing == 0:
+            audit_log.append("[IMPUTATION] No missing values found in working dataset (100% complete).")
+            metadata = duplicate_metadata(clean_df)
+            metadata["benchmark_scores"] = {}
+            metadata["hybrid_routing"] = {}
+            metadata["distribution_fidelity"] = evaluate_distribution_fidelity(df, clean_df)
+            return TransformResult.success(
+                transformed_df=clean_df,
+                applied_actions=actions,
+                audit_log=audit_log,
+                metadata=metadata,
+            )
+
         col_strategies = column_strategies or {}
         chosen_strategy = ImputationStrategy(strategy) if strategy else self.default_strategy
         if chosen_strategy == ImputationStrategy.AUTO_CV and row_count < 2:
@@ -372,11 +716,14 @@ class MissingValueImputer:
         ]
         if not cols_with_nulls:
             audit_log.append("[IMPUTATION] No missing values found in working dataset.")
+            _meta = duplicate_metadata(clean_df)
+            _meta["distribution_fidelity"] = evaluate_distribution_fidelity(df, clean_df)
+            _meta["hybrid_routing"] = {}
             return TransformResult.success(
                 transformed_df=clean_df,
                 applied_actions=actions,
                 audit_log=audit_log,
-                metadata=duplicate_metadata(clean_df),
+                metadata=_meta,
             )
 
         # -------------------------------------------------------------------
@@ -491,6 +838,8 @@ class MissingValueImputer:
         if not cols_with_nulls:
             metadata = duplicate_metadata(clean_df)
             metadata["benchmark_scores"] = benchmark_metadata
+            metadata["hybrid_routing"] = {}
+            metadata["distribution_fidelity"] = evaluate_distribution_fidelity(df, clean_df)
             if metadata["new_duplicates"] > 0:
                 audit_log.append(
                     "[IMPUTATION] WARNING: Imputation introduced "
@@ -523,6 +872,7 @@ class MissingValueImputer:
         # -------------------------------------------------------------------
         # If strategy is AUTO_CV, run benchmark
         best_recommendations: Dict[str, str] = {}
+        hybrid_routing: Dict[str, Any] = {}
         if chosen_strategy == ImputationStrategy.AUTO_CV:
             if row_count < 2:
                 best_recommendations = {
@@ -538,74 +888,378 @@ class MissingValueImputer:
                 best_recommendations = bench_res.get("recommendations", {})
                 audit_log.append(f"[IMPUTATION] Benchmark selections: {best_recommendations}")
 
+        # Case H: Hybrid per-column routing (skewed / symmetric / categorical)
+        if chosen_strategy == ImputationStrategy.HYBRID_AUTO:
+            skewed_cols: List[Any] = []
+            symmetric_cols: List[Any] = []
+            ordinal_cols: List[Any] = []
+            for col in cols_with_nulls:
+                info = classify_hybrid_column(clean_df[col])
+                route = info["route"]
+                estimator_name = {
+                    "hist_gradient_boosting": "HistGradientBoostingRegressor",
+                    "mice_ridge_bounded": "BayesianRidge",
+                    "categorical_classifier": "CategoricalClassifierImputer",
+                }.get(route, route)
+                hybrid_routing[str(col)] = {
+                    "route": route,
+                    "estimator": estimator_name,
+                    "skew": info["skew"],
+                    "n_unique": info["n_unique"],
+                }
+                if route == "hist_gradient_boosting":
+                    skewed_cols.append(col)
+                elif route == "mice_ridge_bounded":
+                    symmetric_cols.append(col)
+                elif col in num_cols:
+                    ordinal_cols.append(col)
+                audit_log.append(
+                    f"[IMPUTATION] hybrid_auto routing for column '{col}': {route} "
+                    f"(skew={info['skew']:.4f}, n_unique={info['n_unique']}, estimator={estimator_name})."
+                )
+
+            for col in ordinal_cols:
+                if not encoded_df[col].isna().any():
+                    continue
+                classifier = CategoricalClassifierImputer(
+                    target_column=col,
+                    random_state=self.random_state,
+                    n_jobs=1,
+                )
+                missing_before = int(clean_df[col].isna().sum())
+                clean_df = classifier.fit_transform(clean_df)
+                encoded_df[col] = clean_df[col].to_numpy()
+                filled_count = missing_before - int(clean_df[col].isna().sum())
+                actions.append(
+                    TransformationAction(
+                        step_id=step_id,
+                        module="imputation",
+                        action_type="impute_hybrid_categorical",
+                        target_columns=[str(col)],
+                        parameters={
+                            "strategy": "hybrid_auto",
+                            "route": "categorical_classifier",
+                            "estimator": "CategoricalClassifierImputer",
+                            "classifier_strategy": classifier.strategy_,
+                            "skew": hybrid_routing[str(col)]["skew"],
+                            "n_unique": hybrid_routing[str(col)]["n_unique"],
+                            "filled_count": filled_count,
+                        },
+                        code_snippet=classifier.replay_code(),
+                    )
+                )
+                audit_log.append(
+                    f"[IMPUTATION] Imputed ordinal column '{col}' via hybrid_auto "
+                    f"categorical_classifier ({filled_count} values)."
+                )
+                step_id += 1
+
+            target_features = [
+                c for c in num_cols
+                if c not in generated_indicators and encoded_df[c].notna().sum() > 0
+            ]
+            n_nearest = min(len(target_features), MAX_NEAREST_FEATURES) if target_features else 1
+
+            active_skewed = [c for c in skewed_cols if encoded_df[c].isna().any()]
+            if active_skewed and target_features:
+                skewed_indices = [target_features.index(c) for c in active_skewed]
+                try:
+                    hgb = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)
+                    hybrid_mice = IterativeImputer(
+                        estimator=hgb,
+                        max_iter=3,
+                        random_state=self.random_state,
+                        sample_posterior=False,
+                        n_nearest_features=n_nearest,
+                    )
+                    imputed_mat = hybrid_mice.fit_transform(
+                        np.asarray(encoded_df[target_features], dtype=np.float32)
+                    )
+                    for col, col_idx in zip(active_skewed, skewed_indices):
+                        encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
+                    code_snippet = (
+                        "from sklearn.experimental import enable_iterative_imputer\n"
+                        "from sklearn.ensemble import HistGradientBoostingRegressor\n"
+                        "from sklearn.impute import IterativeImputer\n"
+                        "_hybrid_estimator = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)\n"
+                        f"_hybrid_mice = IterativeImputer(estimator=_hybrid_estimator, max_iter=3, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                        f"_hybrid_values = _hybrid_mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
+                        f"df[{repr(active_skewed)}] = _hybrid_values[:, {repr(skewed_indices)}].astype(np.float64)"
+                    )
+                    actions.append(
+                        TransformationAction(
+                            step_id=step_id,
+                            module="imputation",
+                            action_type="impute_hybrid_hist_gradient_boosting",
+                            target_columns=[str(c) for c in active_skewed],
+                            parameters={
+                                "strategy": "hybrid_auto",
+                                "route": "hist_gradient_boosting",
+                                "estimator": "HistGradientBoostingRegressor",
+                                "max_iter": 60,
+                                "max_depth": 5,
+                                "random_state": 42,
+                                "iterative_max_iter": 3,
+                                "n_nearest_features": n_nearest,
+                            },
+                            code_snippet=code_snippet,
+                        )
+                    )
+                    audit_log.append(
+                        f"[IMPUTATION] Imputed skewed column(s) {active_skewed} via hybrid_auto "
+                        "HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)."
+                    )
+                    step_id += 1
+                except MemoryError:
+                    gc.collect()
+                    audit_log.append(
+                        "[IMPUTATION] Hybrid HistGradientBoosting hit MemoryError; falling back to median imputation."
+                    )
+                    step_id = self._median_fill_columns(
+                        encoded_df, clean_df, active_skewed, step_id, actions, audit_log
+                    )
+                except Exception:
+                    try:
+                        extra_trees = ExtraTreesRegressor(
+                            n_estimators=30, max_depth=8, random_state=42, n_jobs=1
+                        )
+                        hybrid_mice = IterativeImputer(
+                            estimator=extra_trees,
+                            max_iter=3,
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=n_nearest,
+                        )
+                        imputed_mat = hybrid_mice.fit_transform(
+                            np.asarray(encoded_df[target_features], dtype=np.float32)
+                        )
+                        for col, col_idx in zip(active_skewed, skewed_indices):
+                            encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
+                        code_snippet = (
+                            "from sklearn.experimental import enable_iterative_imputer\n"
+                            "from sklearn.ensemble import ExtraTreesRegressor\n"
+                            "from sklearn.impute import IterativeImputer\n"
+                            "_hybrid_estimator = ExtraTreesRegressor(n_estimators=30, max_depth=8, random_state=42, n_jobs=1)\n"
+                            f"_hybrid_mice = IterativeImputer(estimator=_hybrid_estimator, max_iter=3, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                            f"_hybrid_values = _hybrid_mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
+                            f"df[{repr(active_skewed)}] = _hybrid_values[:, {repr(skewed_indices)}].astype(np.float64)"
+                        )
+                        actions.append(
+                            TransformationAction(
+                                step_id=step_id,
+                                module="imputation",
+                                action_type="impute_hybrid_extra_trees_fallback",
+                                target_columns=[str(c) for c in active_skewed],
+                                parameters={
+                                    "strategy": "hybrid_auto",
+                                    "route": "hist_gradient_boosting",
+                                    "estimator": "ExtraTreesRegressor",
+                                    "n_estimators": 30,
+                                    "max_depth": 8,
+                                    "random_state": 42,
+                                },
+                                code_snippet=code_snippet,
+                            )
+                        )
+                        audit_log.append(
+                            f"[IMPUTATION] Imputed skewed column(s) {active_skewed} via hybrid_auto "
+                            "ExtraTreesRegressor fallback."
+                        )
+                        step_id += 1
+                    except Exception:
+                        gc.collect()
+                        audit_log.append(
+                            "[IMPUTATION] Hybrid ExtraTrees fallback failed; falling back to median imputation."
+                        )
+                        step_id = self._median_fill_columns(
+                            encoded_df, clean_df, active_skewed, step_id, actions, audit_log
+                        )
+
+            active_symmetric = [c for c in symmetric_cols if encoded_df[c].isna().any()]
+            if active_symmetric and target_features:
+                symmetric_indices = [target_features.index(c) for c in active_symmetric]
+                try:
+                    mice = IterativeImputer(
+                        estimator=BayesianRidge(),
+                        max_iter=5,
+                        random_state=self.random_state,
+                        sample_posterior=False,
+                        n_nearest_features=n_nearest,
+                    )
+                    imputed_mat = mice.fit_transform(
+                        np.asarray(encoded_df[target_features], dtype=np.float32)
+                    )
+                    for col, col_idx in zip(active_symmetric, symmetric_indices):
+                        encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
+                    code_snippet = (
+                        "from sklearn.experimental import enable_iterative_imputer\n"
+                        "from sklearn.impute import IterativeImputer\n"
+                        "from sklearn.linear_model import BayesianRidge\n"
+                        f"mice = IterativeImputer(estimator=BayesianRidge(), max_iter=5, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                        f"_hybrid_values = mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
+                        f"df[{repr(active_symmetric)}] = _hybrid_values[:, {repr(symmetric_indices)}].astype(np.float64)"
+                    )
+                    actions.append(
+                        TransformationAction(
+                            step_id=step_id,
+                            module="imputation",
+                            action_type="impute_hybrid_mice_ridge",
+                            target_columns=[str(c) for c in active_symmetric],
+                            parameters={
+                                "strategy": "hybrid_auto",
+                                "route": "mice_ridge_bounded",
+                                "estimator": "BayesianRidge",
+                                "max_iter": 5,
+                                "n_nearest_features": n_nearest,
+                            },
+                            code_snippet=code_snippet,
+                        )
+                    )
+                    audit_log.append(
+                        f"[IMPUTATION] Imputed symmetric column(s) {active_symmetric} via hybrid_auto "
+                        f"bounded IterativeImputer (max_iter=5, n_nearest_features={n_nearest})."
+                    )
+                    step_id += 1
+                except MemoryError:
+                    gc.collect()
+                    audit_log.append(
+                        "[IMPUTATION] Hybrid IterativeImputer hit MemoryError; falling back to median imputation."
+                    )
+                    step_id = self._median_fill_columns(
+                        encoded_df, clean_df, active_symmetric, step_id, actions, audit_log
+                    )
+                except Exception:
+                    try:
+                        k = min(self.n_neighbors, max(1, len(encoded_df) - 1))
+                        knn = KNNImputer(n_neighbors=k)
+                        imputed_mat = self._knn_fit_transform(knn, encoded_df[target_features])
+                        for col, col_idx in zip(active_symmetric, symmetric_indices):
+                            encoded_df[col] = imputed_mat[:, col_idx]
+                        actions.append(
+                            TransformationAction(
+                                step_id=step_id,
+                                module="imputation",
+                                action_type="impute_hybrid_knn_fallback",
+                                target_columns=[str(c) for c in active_symmetric],
+                                parameters={
+                                    "strategy": "hybrid_auto",
+                                    "route": "mice_ridge_bounded",
+                                    "estimator": "KNNImputer",
+                                    "n_neighbors": k,
+                                },
+                                code_snippet=(
+                                    f"from sklearn.impute import KNNImputer\n"
+                                    f"knn = KNNImputer(n_neighbors={k})\n"
+                                    f"_hybrid_values = knn.fit_transform(df[{repr(target_features)}])\n"
+                                    f"df[{repr(active_symmetric)}] = _hybrid_values[:, {repr(symmetric_indices)}].astype(np.float64)"
+                                ),
+                            )
+                        )
+                        audit_log.append(
+                            f"[IMPUTATION] Imputed symmetric column(s) {active_symmetric} via hybrid_auto chunked KNNImputer fallback."
+                        )
+                        step_id += 1
+                    except Exception:
+                        gc.collect()
+                        audit_log.append(
+                            "[IMPUTATION] Hybrid KNN fallback failed; falling back to median imputation."
+                        )
+                        step_id = self._median_fill_columns(
+                            encoded_df, clean_df, active_symmetric, step_id, actions, audit_log
+                        )
+
+            for col in cols_with_nulls:
+                if col not in encoded_df.columns or not encoded_df[col].isna().any():
+                    continue
+                if col in num_cols:
+                    step_id = self._median_fill_columns(
+                        encoded_df, clean_df, [col], step_id, actions, audit_log
+                    )
+                else:
+                    mode_series = encoded_df[col].dropna()
+                    fill_value = float(mode_series.mode().iloc[0]) if len(mode_series) else 0.0
+                    encoded_df[col] = encoded_df[col].fillna(fill_value)
+
         # Case A: If user specified KNN across the dataset
-        if chosen_strategy == ImputationStrategy.KNN or (not col_strategies and chosen_strategy == ImputationStrategy.AUTO_CV and all(best_recommendations.get(c) == "knn" for c in cols_with_nulls)):
+        elif chosen_strategy == ImputationStrategy.KNN or (not col_strategies and chosen_strategy == ImputationStrategy.AUTO_CV and all(best_recommendations.get(c) == "knn" for c in cols_with_nulls)):
             k = min(self.n_neighbors, max(1, len(encoded_df) - 1))
             knn = KNNImputer(n_neighbors=k)
             # Impute on all numeric + encoded columns
             target_features = [c for c in num_cols if c not in generated_indicators and encoded_df[c].notna().sum() > 0]
-            imputed_mat = knn.fit_transform(encoded_df[target_features])
-            encoded_df[target_features] = imputed_mat
+            try:
+                imputed_mat = self._knn_fit_transform(knn, encoded_df[target_features])
+                encoded_df[target_features] = imputed_mat
 
-            code_snippet = (
-                f"from sklearn.impute import KNNImputer\n"
-                f"knn = KNNImputer(n_neighbors={k})\n"
-                f"df[{repr(target_features)}] = knn.fit_transform(df[{repr(target_features)}])"
-            )
-            actions.append(
-                TransformationAction(
-                    step_id=step_id,
-                    module="imputation",
-                    action_type="impute_knn",
-                    target_columns=target_features,
-                    parameters={"n_neighbors": k},
-                    code_snippet=code_snippet,
+                code_snippet = (
+                    f"from sklearn.impute import KNNImputer\n"
+                    f"knn = KNNImputer(n_neighbors={k})\n"
+                    f"df[{repr(target_features)}] = knn.fit_transform(df[{repr(target_features)}])"
                 )
-            )
-            audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via KNNImputer (k={k}).")
-            step_id += 1
+                actions.append(
+                    TransformationAction(
+                        step_id=step_id,
+                        module="imputation",
+                        action_type="impute_knn",
+                        target_columns=target_features,
+                        parameters={"n_neighbors": k},
+                        code_snippet=code_snippet,
+                    )
+                )
+                audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via KNNImputer (k={k}).")
+                step_id += 1
+            except MemoryError:
+                gc.collect()
+                audit_log.append("[IMPUTATION] KNNImputer hit MemoryError; falling back to median imputation.")
+                step_id = self._median_fill_columns(encoded_df, clean_df, target_features, step_id, actions, audit_log)
 
         # Case B: If user specified MICE (BayesianRidge or RandomForest)
         elif chosen_strategy in (ImputationStrategy.MICE_RIDGE, ImputationStrategy.MICE_RF):
             use_rf = (chosen_strategy == ImputationStrategy.MICE_RF)
             estimator = RandomForestRegressor(n_estimators=15, max_depth=6, random_state=self.random_state, n_jobs=-1) if use_rf else BayesianRidge()
             target_features = [c for c in num_cols if c not in generated_indicators and encoded_df[c].notna().sum() > 0]
-
+            n_features = len(target_features)
             mice = IterativeImputer(
                 estimator=estimator,
-                max_iter=self.mice_max_iter,
+                max_iter=min(self.mice_max_iter, 5),
                 random_state=self.random_state,
+                sample_posterior=False,
+                n_nearest_features=min(n_features, MAX_NEAREST_FEATURES) if n_features > 0 else 1,
             )
-            imputed_mat = mice.fit_transform(encoded_df[target_features])
-            encoded_df[target_features] = imputed_mat
+            try:
+                imputed_mat = mice.fit_transform(np.asarray(encoded_df[target_features], dtype=np.float32))
+                encoded_df[target_features] = np.asarray(imputed_mat, dtype=np.float64)
 
-            est_name = "RandomForestRegressor" if use_rf else "BayesianRidge"
-            est_import = "from sklearn.ensemble import RandomForestRegressor" if use_rf else "from sklearn.linear_model import BayesianRidge"
-            estimator_code = (
-                f"RandomForestRegressor(n_estimators=15, max_depth=6, "
-                f"random_state={self.random_state}, n_jobs=-1)"
-                if use_rf
-                else "BayesianRidge()"
-            )
-            code_snippet = (
-                f"from sklearn.experimental import enable_iterative_imputer\n"
-                f"from sklearn.impute import IterativeImputer\n"
-                f"{est_import}\n"
-                f"mice = IterativeImputer(estimator={estimator_code}, max_iter={self.mice_max_iter}, random_state={self.random_state})\n"
-                f"df[{repr(target_features)}] = mice.fit_transform(df[{repr(target_features)}])"
-            )
-            actions.append(
-                TransformationAction(
-                    step_id=step_id,
-                    module="imputation",
-                    action_type=f"impute_{chosen_strategy.value}",
-                    target_columns=target_features,
-                    parameters={"max_iter": self.mice_max_iter, "estimator": est_name},
-                    code_snippet=code_snippet,
+                est_name = "RandomForestRegressor" if use_rf else "BayesianRidge"
+                est_import = "from sklearn.ensemble import RandomForestRegressor" if use_rf else "from sklearn.linear_model import BayesianRidge"
+                estimator_code = (
+                    f"RandomForestRegressor(n_estimators=15, max_depth=6, "
+                    f"random_state={self.random_state}, n_jobs=-1)"
+                    if use_rf
+                    else "BayesianRidge()"
                 )
-            )
-            audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via IterativeImputer ({est_name}).")
-            step_id += 1
+                code_snippet = (
+                    f"from sklearn.experimental import enable_iterative_imputer\n"
+                    f"from sklearn.impute import IterativeImputer\n"
+                    f"{est_import}\n"
+                    f"mice = IterativeImputer(estimator={estimator_code}, max_iter={self.mice_max_iter}, random_state={self.random_state})\n"
+                    f"df[{repr(target_features)}] = mice.fit_transform(df[{repr(target_features)}])"
+                )
+                actions.append(
+                    TransformationAction(
+                        step_id=step_id,
+                        module="imputation",
+                        action_type=f"impute_{chosen_strategy.value}",
+                        target_columns=target_features,
+                        parameters={"max_iter": self.mice_max_iter, "estimator": est_name},
+                        code_snippet=code_snippet,
+                    )
+                )
+                audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via IterativeImputer ({est_name}).")
+                step_id += 1
+            except MemoryError:
+                gc.collect()
+                audit_log.append("[IMPUTATION] IterativeImputer hit MemoryError; falling back to median imputation.")
+                step_id = self._median_fill_columns(encoded_df, clean_df, target_features, step_id, actions, audit_log)
 
         # Case C: Column-by-Column (Mean, Median, Most Frequent, or Auto-CV Per-Feature)
         else:
@@ -613,7 +1267,95 @@ class MissingValueImputer:
                 strat_name = col_strategies.get(col, best_recommendations.get(col, chosen_strategy.value))
                 is_num = col in num_cols
 
-                if strat_name in ("mean", "median") and is_num:
+                if strat_name == "hybrid_auto" and is_num:
+                    info = classify_hybrid_column(clean_df[col])
+                    route = info["route"]
+                    hybrid_routing[str(col)] = {
+                        "route": route,
+                        "estimator": "HistGradientBoostingRegressor" if route == "hist_gradient_boosting" else "BayesianRidge",
+                        "skew": info["skew"],
+                        "n_unique": info["n_unique"],
+                    }
+                    pred_features = [c for c in num_cols if encoded_df[c].notna().sum() > 0]
+                    is_hist = route == "hist_gradient_boosting"
+                    estimator: Any = (
+                        HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)
+                        if is_hist
+                        else BayesianRidge()
+                    )
+                    est_code = (
+                        "HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)"
+                        if is_hist
+                        else "BayesianRidge()"
+                    )
+                    iterative_max = 3 if is_hist else 5
+                    n_nearest_single = min(len(pred_features), MAX_NEAREST_FEATURES) if pred_features else 1
+                    try:
+                        hybrid_single = IterativeImputer(
+                            estimator=estimator,
+                            max_iter=iterative_max,
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=n_nearest_single,
+                        )
+                        res = hybrid_single.fit_transform(
+                            np.asarray(encoded_df[pred_features], dtype=np.float32)
+                        )
+                        col_idx = pred_features.index(col)
+                        encoded_df[col] = np.asarray(res, dtype=np.float64)[:, col_idx]
+                        if route == "categorical_classifier":
+                            observed_vals = clean_df[col].dropna()
+                            if len(observed_vals) and bool(np.allclose(observed_vals.to_numpy(dtype=float), np.round(observed_vals.to_numpy(dtype=float)))):
+                                encoded_df[col] = np.clip(
+                                    np.round(encoded_df[col].to_numpy(dtype=float)),
+                                    float(observed_vals.min()),
+                                    float(observed_vals.max()),
+                                )
+                        code_snippet = (
+                            "from sklearn.experimental import enable_iterative_imputer\n"
+                            "from sklearn.impute import IterativeImputer\n"
+                            + ("from sklearn.ensemble import HistGradientBoostingRegressor\n" if is_hist else "from sklearn.linear_model import BayesianRidge\n")
+                            + f"_hybrid_values = IterativeImputer(estimator={est_code}, max_iter={iterative_max}, random_state={self.random_state}, n_nearest_features={n_nearest_single}).fit_transform(df[{repr(pred_features)}].astype(np.float32))\n"
+                            f"df[{col!r}] = _hybrid_values[:, {col_idx}].astype(np.float64)"
+                        )
+                        actions.append(
+                            TransformationAction(
+                                step_id=step_id,
+                                module="imputation",
+                                action_type="impute_hybrid_auto",
+                                target_columns=[str(col)],
+                                parameters={
+                                    "strategy": "hybrid_auto",
+                                    "route": route,
+                                    "estimator": "HistGradientBoostingRegressor" if is_hist else "BayesianRidge",
+                                    "skew": info["skew"],
+                                    "n_unique": info["n_unique"],
+                                },
+                                code_snippet=code_snippet,
+                            )
+                        )
+                        audit_log.append(
+                            f"[IMPUTATION] hybrid_auto routing for column '{col}': {route} (skew={info['skew']:.4f})."
+                        )
+                        step_id += 1
+                    except MemoryError:
+                        gc.collect()
+                        audit_log.append(
+                            f"[IMPUTATION] hybrid_auto hit MemoryError for column '{col}'; falling back to median."
+                        )
+                        step_id = self._median_fill_columns(
+                            encoded_df, clean_df, [col], step_id, actions, audit_log
+                        )
+                    except Exception:
+                        gc.collect()
+                        audit_log.append(
+                            f"[IMPUTATION] hybrid_auto failed for column '{col}'; falling back to median."
+                        )
+                        step_id = self._median_fill_columns(
+                            encoded_df, clean_df, [col], step_id, actions, audit_log
+                        )
+
+                elif strat_name in ("mean", "median") and is_num:
                     observed_values = clean_df[col].dropna()
                     if observed_values.empty:
                         stat_val = 0.0
@@ -646,28 +1388,52 @@ class MissingValueImputer:
                     knn = KNNImputer(n_neighbors=k)
                     # Use all available numeric features as predictors
                     pred_features = [c for c in num_cols if encoded_df[c].notna().sum() > 0]
-                    res = knn.fit_transform(encoded_df[pred_features])
-                    col_idx = pred_features.index(col)
-                    encoded_df[col] = res[:, col_idx]
+                    try:
+                        res = self._knn_fit_transform(knn, encoded_df[pred_features])
+                        col_idx = pred_features.index(col)
+                        encoded_df[col] = res[:, col_idx]
 
-                    code_snippet = (
-                        f"from sklearn.impute import KNNImputer\n"
-                        f"knn = KNNImputer(n_neighbors={k})\n"
-                        f"_knn_values = knn.fit_transform(df[{repr(pred_features)}])\n"
-                        f"df[{col!r}] = _knn_values[:, {col_idx}]"
-                    )
-                    actions.append(
-                        TransformationAction(
-                            step_id=step_id,
-                            module="imputation",
-                            action_type="impute_knn",
-                            target_columns=[col],
-                            parameters={"n_neighbors": k},
-                            code_snippet=code_snippet,
+                        code_snippet = (
+                            f"from sklearn.impute import KNNImputer\n"
+                            f"knn = KNNImputer(n_neighbors={k})\n"
+                            f"_knn_values = knn.fit_transform(df[{repr(pred_features)}])\n"
+                            f"df[{col!r}] = _knn_values[:, {col_idx}]"
                         )
-                    )
-                    audit_log.append(f"[IMPUTATION] Imputed column '{col}' using KNNImputer (k={k}).")
-                    step_id += 1
+                        actions.append(
+                            TransformationAction(
+                                step_id=step_id,
+                                module="imputation",
+                                action_type="impute_knn",
+                                target_columns=[col],
+                                parameters={"n_neighbors": k},
+                                code_snippet=code_snippet,
+                            )
+                        )
+                        audit_log.append(f"[IMPUTATION] Imputed column '{col}' using KNNImputer (k={k}).")
+                        step_id += 1
+                    except MemoryError:
+                        gc.collect()
+                        audit_log.append(
+                            f"[IMPUTATION] KNNImputer hit MemoryError for column '{col}'; falling back to median."
+                        )
+                        observed_values = clean_df[col].dropna()
+                        stat_val = 0.0 if observed_values.empty else float(observed_values.median())
+                        encoded_df[col] = encoded_df[col].fillna(stat_val)
+                        code_snippet = (
+                            f"df[{col!r}] = df[{col!r}].fillna(df[{col!r}].median())"
+                        )
+                        actions.append(
+                            TransformationAction(
+                                step_id=step_id,
+                                module="imputation",
+                                action_type="impute_median_oom_fallback",
+                                target_columns=[col],
+                                parameters={"strategy": "median", "fill_value": round(stat_val, 4)},
+                                code_snippet=code_snippet,
+                            )
+                        )
+                        audit_log.append(f"[IMPUTATION] Imputed column '{col}' using median (OOM fallback) ({round(stat_val, 4)}).")
+                        step_id += 1
 
                 else:
                     # Categorical or fallback: Most Frequent (Mode)
@@ -732,6 +1498,15 @@ class MissingValueImputer:
 
         metadata = duplicate_metadata(final_df)
         metadata["benchmark_scores"] = benchmark_metadata
+        metadata["hybrid_routing"] = hybrid_routing
+        distribution_fidelity = evaluate_distribution_fidelity(df, final_df)
+        metadata["distribution_fidelity"] = distribution_fidelity
+        if distribution_fidelity.get("flagged_columns"):
+            audit_log.append(
+                "[IMPUTATION] Distribution Fidelity Gate flagged column(s) "
+                f"{distribution_fidelity['flagged_columns']} (KS > {KS_FLAG_THRESHOLD} or "
+                f"variance shrinkage > {VARIANCE_SHRINKAGE_THRESHOLD})."
+            )
         if metadata["new_duplicates"] > 0:
             audit_log.append(
                 "[IMPUTATION] WARNING: Imputation introduced "

@@ -26,7 +26,10 @@ def render_tab_sharpness(uploaded_file) -> None:
     if buffer is None:
         st.info("Select a decodable image to run sharpness evaluation.")
         return
-    image_bgr = buffer.raw_bgr
+    # Evaluate the canonical processed artifact so Restoration and Color
+    # Grading changes are reflected here on the next rerun.
+    image_bgr = buffer.get_final_output()
+    is_processed = buffer.restored_bgr is not None or buffer.graded_bgr is not None
 
     cutoff = st.slider(
         "Laplacian Variance Cutoff: var(∇²I)",
@@ -84,7 +87,10 @@ def render_tab_sharpness(uploaded_file) -> None:
         )
     height, width = image_bgr.shape[:2]
     channels = 1 if image_bgr.ndim == 2 else image_bgr.shape[2]
-    st.caption(f"Resolution: {width} × {height} | Channels: {channels}")
+    st.caption(
+        f"Source: {'Processed / Enhanced output' if is_processed else 'Original raw'} · "
+        f"Resolution: {width} × {height} | Channels: {channels}"
+    )
     st.image(
         bgr_to_display(image_bgr),
         caption=st.session_state.get("image_selected_name", "Original image"),

@@ -13,6 +13,8 @@ import pandas as pd
 import streamlit as st
 
 from core.schema_inference import ExecutionStatus, ModuleResult
+from core.dataset_manager import DatasetManager
+from modules.imputation.imputer import normalize_missing_tokens
 from ui.theme import (
     COLORS,
     PLOTLY_LAYOUT,
@@ -22,6 +24,38 @@ from ui.theme import (
     section_header,
 )
 from ui.utils_ux import render_tab_guidance_header
+
+
+_SAFE_FRAGMENT = getattr(st, "fragment", lambda f: f)
+
+
+def _rerun_app() -> None:
+    """Rerun the whole app so sibling tabs and the sidebar see committed state."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:  # Older Streamlit builds without scoped reruns.
+        st.rerun()
+
+
+def _resolve_imputation_source_version(state) -> str:
+    """Return the canonical version Imputation should read from and commit from.
+
+    Privacy output (``v1_privacy``) is the intended input, but the workspace
+    may legitimately start from ``v0_raw`` when the firewall was skipped. The
+    source must match what the tab renders and what downstream tabs consume.
+    """
+    versions = state.get("dataset_versions") or {}
+    if isinstance(versions, dict) and versions.get("v1_privacy") is not None:
+        return "v1_privacy"
+    active = state.get("active_version")
+    if isinstance(versions, dict) and active in versions and versions[active] is not None:
+        return str(active)
+    if isinstance(versions, dict):
+        for version, frame in reversed(list(versions.items())):
+            if isinstance(frame, pd.DataFrame):
+                return str(version)
+    return "v1_privacy"
+
 
 
 def _dataset_fingerprint(df: pd.DataFrame) -> int:
@@ -63,8 +97,57 @@ def _cached_impute(
         column_strategies=dict(column_strategies) if column_strategies else None,
         add_mnar_indicators=add_mnar,
         dataset_version=source_version,
-        start_step_id=step_id,
+                        start_step_id=step_id,
+                    )
+
+
+@st.cache_data(max_entries=4, ttl=1800, show_spinner=False)
+def _cached_missingness_summary(dataset_fingerprint: int, source_version: str) -> pd.DataFrame:
+    """Cache the 📋 Column Missingness Summary keyed by dataset fingerprint."""
+    src_df = normalize_missing_tokens(st.session_state["dataset_versions"][source_version])
+    null_info = src_df.isnull().sum()
+    return pd.DataFrame({
+        "Column": null_info.index,
+        "Null Count": null_info.values,
+        "Null %": (null_info / len(src_df) * 100).round(2),
+        "Dtype": [str(src_df[c].dtype) for c in null_info.index],
+    }).sort_values("Null %", ascending=False).reset_index(drop=True)
+
+
+@st.cache_data(max_entries=4, ttl=1800, show_spinner=False)
+def _cached_cv_benchmark(
+    dataset_fingerprint: int,
+    drop_threshold: float,
+    source_version: str,
+    strategy: str,
+) -> dict:
+    """
+    Cache the auto_cv CV-RMSE evaluation keyed ONLY by (dataset_fingerprint, drop_threshold)
+    (plus source_version/strategy) so toggling MNAR indicators or preview settings never
+    re-runs the expensive MICE/KNN CV benchmark.
+    """
+    from modules.imputation.imputer import (
+        ImputationStrategy,
+        MissingValueImputer,
     )
+
+    src_df = normalize_missing_tokens(
+        st.session_state["dataset_versions"][source_version]
+    )
+    imputer = MissingValueImputer(
+        default_strategy=ImputationStrategy(strategy),
+        drop_high_missing=bool(drop_threshold),
+    )
+    cols = [c for c in src_df.columns if src_df[c].isna().sum() > 0]
+    if not cols:
+        return {"scores": {}, "recommendations": {}}
+    return imputer.benchmark_dataset(src_df, target_cols=cols)
+
+
+@_SAFE_FRAGMENT
+def _render_strategy_panel() -> tuple[str, dict, bool, bool, bool]:
+    """Renders imputation strategy controls (fragment-isolated from full app reruns)."""
+    return _render_strategy_controls()
 
 
 def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
@@ -75,15 +158,18 @@ def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
     with col1:
         strategy = st.selectbox(
             "Global Strategy",
-            options=["auto_cv", "knn", "mice_ridge", "mice_rf", "median", "mean", "most_frequent"],
-            index=["auto_cv", "knn", "mice_ridge", "mice_rf", "median", "mean", "most_frequent"].index(
+            options=["auto_cv", "hybrid_auto", "knn", "mice_ridge", "mice_rf", "median", "mean", "most_frequent"],
+            index=["auto_cv", "hybrid_auto", "knn", "mice_ridge", "mice_rf", "median", "mean", "most_frequent"].index(
                 st.session_state.get("cfg_impute_strategy", "auto_cv")
+                if st.session_state.get("cfg_impute_strategy", "auto_cv") in ["auto_cv", "hybrid_auto", "knn", "mice_ridge", "mice_rf", "median", "mean", "most_frequent"]
+                else "auto_cv"
             ),
             key="impute_global_strategy",
             help=(
                 "**What it does:** Chooses how missing (`NaN`/null) values are filled to create `v2_imputed`.\n\n"
                 "**When to use:**\n"
                 "- **auto_cv (Recommended):** Benchmarks strategies per column via cross-validation RMSE and picks the lowest-error method automatically.\n"
+                "- **hybrid_auto:** Routes per column by distribution — skewed/heavy-tailed numeric columns to HistGradientBoosting iterative imputation, symmetric continuous columns to bounded MICE/KNN, and categorical/ordinal columns to a classifier imputer; then runs the KS distribution-fidelity gate.\n"
                 "- **knn / mice_ridge:** Use when numeric columns are correlated so neighbors/regressors predict missing cells accurately.\n"
                 "- **mice_rf:** Use for non-linear tabular relationships (slower on large tables).\n"
                 "- **median / mean:** Use for ultra-fast baselines or skewed numeric distributions (`median` resists outliers).\n"
@@ -318,6 +404,258 @@ def _render_imputation_preview(
                 )
 
 
+def _render_distribution_fidelity_and_lineage(
+    original_df: pd.DataFrame,
+    transform_result,
+    module_result,
+    strategy_value: str,
+) -> None:
+    """Compact Distribution Fidelity & Lineage expander with manifest download."""
+    fidelity: dict = {}
+    if transform_result is not None and getattr(transform_result, "metadata", None):
+        fidelity = transform_result.metadata.get("distribution_fidelity") or {}
+    if not fidelity and module_result is not None:
+        fidelity = (module_result.metrics or {}).get("distribution_fidelity") or {}
+
+    imputed_df = getattr(transform_result, "transformed_df", None) if transform_result else None
+    if not fidelity and imputed_df is not None:
+        try:
+            from modules.imputation.imputer import evaluate_distribution_fidelity
+
+            fidelity = evaluate_distribution_fidelity(original_df, imputed_df)
+        except Exception:
+            fidelity = {}
+    if not fidelity and imputed_df is None:
+        return
+
+    mean_ks = float(fidelity.get("mean_ks_stat", 0.0) or 0.0)
+    max_ks = float(fidelity.get("max_ks_stat", 0.0) or 0.0)
+    flagged = [str(column) for column in fidelity.get("flagged_columns", [])]
+
+    with st.expander("Distribution Fidelity & Lineage", expanded=False):
+        st.markdown(
+            f"**Mean KS Drift:** {mean_ks:.4f} &nbsp;|&nbsp; **Max KS Drift:** {max_ks:.4f}",
+            unsafe_allow_html=True,
+        )
+        if flagged:
+            st.warning(
+                "Flagged columns (KS > 0.15 or variance shrinkage > 25%): "
+                + ", ".join(flagged)
+            )
+        else:
+            st.success("No flagged columns — imputed distributions preserved (KS ≤ 0.15).")
+
+        per_column = fidelity.get("columns") or fidelity.get("per_column") or {}
+        if per_column:
+            detail_rows = [
+                {
+                    "Column": column,
+                    "KS Stat": round(float(detail.get("ks_stat", 0.0)), 4),
+                    "Norm. Wasserstein": round(float(detail.get("normalized_wasserstein", 0.0)), 4),
+                    "Variance Shrinkage": round(float(detail.get("variance_shrinkage", 0.0)), 4),
+                    "Flagged": "⚠️" if detail.get("flagged") else "✓",
+                }
+                for column, detail in per_column.items()
+            ]
+            st.dataframe(pd.DataFrame(detail_rows), width="stretch", hide_index=True)
+
+        try:
+            from core.lineage import PipelineManifest
+
+            snippet = (
+                "from modules.imputation.imputer import impute_missing_values\n"
+                f"result = impute_missing_values(df, strategy={str(strategy_value)!r})\n"
+                "df_imputed = result.transformed_df"
+            )
+            manifest = PipelineManifest.for_dataframe(
+                original_df,
+                modality="tabular",
+                parameters={
+                    "strategy": str(strategy_value),
+                    "module": "imputation",
+                },
+                quality_delta={
+                    "mean_ks_stat": mean_ks,
+                    "max_ks_stat": max_ks,
+                    "mean_normalized_wasserstein": float(
+                        fidelity.get("mean_normalized_wasserstein", 0.0) or 0.0
+                    ),
+                    "flagged_columns": flagged,
+                },
+                reproducible_snippet=snippet,
+            )
+            st.download_button(
+                label="Download Lineage Manifest (.json)",
+                data=manifest.to_json().encode("utf-8"),
+                file_name="pipeline_manifest.json",
+                mime="application/json",
+                key="download_lineage_manifest",
+                width="stretch",
+            )
+        except Exception as exc:
+            st.warning(f"Lineage manifest unavailable: {exc}")
+
+
+def _commit_imputed_dataset(
+    tr,
+    source_version: str,
+    strategy: str,
+    session_state=None,
+) -> ModuleResult:
+    """Atomically publish the imputed frame as the canonical ``v2_imputed`` state.
+
+    Writes the same ``dataset_versions`` entry that Anomaly, Audit, Export, and
+    the sidebar read, invalidates derived module/transform results, and clears
+    stale export caches. Returns the committed ``ModuleResult``.
+    """
+    state = st.session_state if session_state is None else session_state
+    versions = state.setdefault("dataset_versions", {})
+    src_df = versions.get(source_version)
+    if src_df is None:
+        raise KeyError(f"Imputation source version {source_version!r} is unavailable.")
+
+    transformed_df = tr.transformed_df
+    normalized_source = normalize_missing_tokens(src_df)
+    common_columns = [
+        column for column in normalized_source.columns if column in transformed_df.columns
+    ]
+    n_imputed = sum(
+        int(
+            (
+                normalized_source[column].isna()
+                & transformed_df[column].notna()
+            ).sum()
+        )
+        for column in common_columns
+    )
+    duplicate_metadata = tr.metadata or {}
+    new_duplicates = int(duplicate_metadata.get("new_duplicates", 0))
+
+    imputation_result = ModuleResult(
+        status=ExecutionStatus.SUCCESS,
+        module_name="imputation",
+        dataset_version="v2_imputed",
+        metrics={
+            "n_missing_imputed": n_imputed,
+            "n_dropped_high_missing": sum(
+                len(action.target_columns)
+                for action in tr.applied_actions
+                if action.action_type == "drop_high_missing"
+            ),
+            "n_mnar_indicators_added": sum(
+                action.action_type == "mnar_indicator"
+                for action in tr.applied_actions
+            ),
+            "strategy_used": strategy,
+            "benchmark_scores": duplicate_metadata.get("benchmark_scores", {}),
+            "distribution_fidelity": duplicate_metadata.get(
+                "distribution_fidelity", {}
+            ),
+            "hybrid_routing": duplicate_metadata.get("hybrid_routing", {}),
+            "pre_imputation_duplicate_count": int(
+                duplicate_metadata.get("pre_imputation_duplicate_count", 0)
+            ),
+            "post_imputation_duplicate_count": int(
+                duplicate_metadata.get("post_imputation_duplicate_count", 0)
+            ),
+            "new_duplicates": new_duplicates,
+        },
+        issues=(
+            [f"Imputation introduced {new_duplicates} new exact duplicate rows."]
+            if new_duplicates > 0
+            else []
+        ),
+        artifacts={},
+    )
+
+    # Canonical version ledger read by every downstream tab and the sidebar.
+    versions.pop("v2_imputed", None)
+    versions.pop("v3_anomaly", None)
+    versions["v2_imputed"] = transformed_df.copy(deep=True)
+
+    # Mirror the committed frame to all canonical active dataset keys so the
+    # sidebar, preview table, and downstream tabs (Anomaly, Privacy, Export)
+    # all read the same imputed frame immediately.
+    state["df"] = transformed_df.copy(deep=True)
+    state["working_df"] = transformed_df.copy(deep=True)
+    state["imputed_df"] = transformed_df.copy(deep=True)
+
+    # Register v2_imputed in the DatasetManager tier-1 ledger used by
+    # sidebar/export/anomaly/privacy flows.
+    try:
+        _dm = DatasetManager()
+        if _dm.has_version("v2_imputed"):
+            _dm.delete_version("v2_imputed")
+        _dm.register_version("v2_imputed", transformed_df.copy(deep=True), set_active=True)
+    except Exception:
+        pass
+
+    # Persist an imputation report/manifest for downstream consumers.
+    state["imputation_report"] = {
+        "module": "imputation",
+        "dataset_version": "v2_imputed",
+        "status": "success",
+        "n_missing_imputed": n_imputed,
+        "n_dropped_high_missing": sum(
+            len(action.target_columns)
+            for action in tr.applied_actions
+            if action.action_type == "drop_high_missing"
+        ),
+        "n_mnar_indicators_added": sum(
+            action.action_type == "mnar_indicator"
+            for action in tr.applied_actions
+        ),
+        "strategy_used": strategy,
+        "source_version": source_version,
+        "metrics": imputation_result.metrics,
+        "audit_log": list(tr.audit_log),
+    }
+
+    downstream_modules = {"imputation", "anomaly"}
+    module_results = state.setdefault("module_results", {})
+    transform_results = state.setdefault("transform_results", {})
+    for module_name in downstream_modules:
+        module_results.pop(module_name, None)
+        transform_results.pop(module_name, None)
+    health_result = module_results.get("health_audit")
+    if (
+        health_result is not None
+        and health_result.dataset_version in {"v2_imputed", "v3_anomaly"}
+    ):
+        module_results.pop("health_audit", None)
+    module_results["imputation"] = imputation_result
+    transform_results["imputation"] = tr
+
+    retained_actions = [
+        action
+        for action in state.get("action_ledger", [])
+        if getattr(action, "module", None) not in downstream_modules
+    ]
+    state["active_version"] = "v2_imputed"
+    state["_pending_active_version"] = "v2_imputed"
+    state["action_ledger"] = retained_actions + tr.applied_actions
+    state["audit_logs"] = [
+        entry
+        for entry in state.get("audit_logs", [])
+        if not any(
+            tag in str(entry).upper() for tag in ("[IMPUTATION]", "[ANOMALY]")
+        )
+    ] + tr.audit_log
+    state["imputation_flash_message"] = (
+        f"Imputation complete: {n_imputed} values filled. "
+        "Anomaly, Audit, Export, and the sidebar now use v2_imputed."
+    )
+    for cache_key in (
+        "pdf_bytes_cache",
+        "pdf_filename_cache",
+        "pipeline_bytes_cache",
+        "pipeline_fingerprint_cache",
+        "_anomaly_winsor_preflight",
+    ):
+        state.pop(cache_key, None)
+    return imputation_result
+
+
 def render_impute_tab(
     df: pd.DataFrame,
     module_result=None,
@@ -355,6 +693,16 @@ def render_impute_tab(
         st.info("Upload a dataset and run the Privacy Firewall first, then run Imputation.")
         return
 
+    # Normalize string sentinels ("NA", "", "None", "?") before counting so the
+    # zero-missingness guard can never hide real missing cells.
+    df = normalize_missing_tokens(df)
+
+    # Zero-missingness fast path: skip CV benchmarking entirely (<5 ms banner).
+    total_missing = int(df.isna().sum().sum())
+    if total_missing == 0:
+        st.success("No missing values detected — dataset is 100% complete")
+        return
+
     flash_message = st.session_state.pop("imputation_flash_message", None)
     if flash_message:
         st.success(flash_message)
@@ -367,8 +715,9 @@ def render_impute_tab(
             f"Post-imputation audit found {existing_new_duplicates} newly duplicated rows."
         )
 
-    # Render controls and get user config
-    strategy, col_strategies, add_mnar, drop_high, run_impute = _render_strategy_controls()
+    # Render controls and get user config (fragment-isolated so widget changes
+    # do not re-run app.py / ui/sidebar.py).
+    strategy, col_strategies, add_mnar, drop_high, run_impute = _render_strategy_panel()
 
     # Show metrics from previous run if available
     metrics = module_result.metrics if module_result else {}
@@ -388,18 +737,17 @@ def render_impute_tab(
 
     # Run imputation on button click (event-gated)
     if run_impute:
-        source_version = "v1_privacy"
+        source_version = _resolve_imputation_source_version(st.session_state)
         src_df = st.session_state["dataset_versions"].get(source_version)
         if src_df is None:
-            st.error("Run the Privacy Firewall before imputation.")
+            st.error("Upload a dataset before running imputation.")
         else:
             with st.spinner("Evaluating CV-RMSE across MICE, KNN, and Simple Imputers..."):
                 try:
-                    downstream_modules = {"imputation", "anomaly"}
                     retained_actions = [
                         action
                         for action in st.session_state.get("action_ledger", [])
-                        if getattr(action, "module", None) not in downstream_modules
+                        if getattr(action, "module", None) not in {"imputation", "anomaly"}
                     ]
                     step_id = max(
                         (getattr(action, "step_id", 0) for action in retained_actions),
@@ -417,98 +765,15 @@ def render_impute_tab(
                     )
 
                     if tr.status == ExecutionStatus.SUCCESS and tr.transformed_df is not None:
-                        common_columns = [
-                            col for col in src_df.columns if col in tr.transformed_df.columns
-                        ]
-                        n_imputed = sum(
-                            int((src_df[col].isna() & tr.transformed_df[col].notna()).sum())
-                            for col in common_columns
+                        _commit_imputed_dataset(
+                            tr,
+                            source_version,
+                            strategy,
+                            st.session_state,
                         )
-                        duplicate_metadata = tr.metadata or {}
-                        new_duplicates = int(
-                            duplicate_metadata.get("new_duplicates", 0)
-                        )
-                        imputation_result = ModuleResult(
-                            status=ExecutionStatus.SUCCESS,
-                            module_name="imputation",
-                            dataset_version="v2_imputed",
-                            metrics={
-                                "n_missing_imputed": n_imputed,
-                                "n_dropped_high_missing": sum(
-                                    len(action.target_columns)
-                                    for action in tr.applied_actions
-                                    if action.action_type == "drop_high_missing"
-                                ),
-                                "n_mnar_indicators_added": sum(
-                                    action.action_type == "mnar_indicator"
-                                    for action in tr.applied_actions
-                                ),
-                                "strategy_used": strategy,
-                                "benchmark_scores": duplicate_metadata.get(
-                                    "benchmark_scores", {}
-                                ),
-                                "pre_imputation_duplicate_count": int(
-                                    duplicate_metadata.get(
-                                        "pre_imputation_duplicate_count", 0
-                                    )
-                                ),
-                                "post_imputation_duplicate_count": int(
-                                    duplicate_metadata.get(
-                                        "post_imputation_duplicate_count", 0
-                                    )
-                                ),
-                                "new_duplicates": new_duplicates,
-                            },
-                            issues=(
-                                [
-                                    f"Imputation introduced {new_duplicates} new exact duplicate rows."
-                                ]
-                                if new_duplicates > 0
-                                else []
-                            ),
-                            artifacts={},
-                        )
-
-                        versions = st.session_state["dataset_versions"]
-                        versions.pop("v2_imputed", None)
-                        versions.pop("v3_anomaly", None)
-                        versions["v2_imputed"] = tr.transformed_df.copy(deep=True)
-
-                        module_results = st.session_state.setdefault("module_results", {})
-                        transform_results = st.session_state.setdefault("transform_results", {})
-                        for module_name in downstream_modules:
-                            module_results.pop(module_name, None)
-                            transform_results.pop(module_name, None)
-                        health_result = module_results.get("health_audit")
-                        if (
-                            health_result is not None
-                            and health_result.dataset_version
-                            in {"v2_imputed", "v3_anomaly"}
-                        ):
-                            module_results.pop("health_audit", None)
-                        module_results["imputation"] = imputation_result
-                        transform_results["imputation"] = tr
-
-                        st.session_state["active_version"] = "v2_imputed"
-                        st.session_state["_pending_active_version"] = "v2_imputed"
-                        st.session_state["action_ledger"] = retained_actions + tr.applied_actions
-                        st.session_state["audit_logs"] = [
-                            entry
-                            for entry in st.session_state.get("audit_logs", [])
-                            if not any(
-                                tag in str(entry).upper()
-                                for tag in ("[IMPUTATION]", "[ANOMALY]")
-                            )
-                        ] + tr.audit_log
-                        st.session_state["imputation_flash_message"] = (
-                            f"Imputation complete: {n_imputed} values filled."
-                        )
-                        st.session_state.pop("pdf_bytes_cache", None)
-                        st.session_state.pop("pdf_filename_cache", None)
-                        st.session_state.pop("pipeline_bytes_cache", None)
-                        st.session_state.pop("pipeline_fingerprint_cache", None)
-                        st.session_state.pop("_anomaly_winsor_preflight", None)
-                        st.rerun()
+                        # Refresh sibling tabs and the sidebar so the committed
+                        # missing-value and shape metrics are visible immediately.
+                        _rerun_app()
                     else:
                         st.error(tr.error_message or "Imputation returned no output.")
 
@@ -528,15 +793,17 @@ def render_impute_tab(
         # Also show preview if v2_imputed exists in session but we're viewing a different version
         pass
 
-    # Show column-level missingness summary
+    _render_distribution_fidelity_and_lineage(
+        df,
+        transform_result,
+        module_result,
+        str(metrics.get("strategy_used", strategy)),
+    )
+
+    # Show column-level missingness summary (cached by dataset fingerprint)
     st.markdown(section_header("📋 Column Missingness Summary"), unsafe_allow_html=True)
-    null_info = df.isnull().sum()
-    missing_df = pd.DataFrame({
-        "Column": null_info.index,
-        "Null Count": null_info.values,
-        "Null %": (null_info / len(df) * 100).round(2),
-        "Dtype": [str(df[c].dtype) for c in null_info.index],
-    }).sort_values("Null %", ascending=False).reset_index(drop=True)
+    source_version = _resolve_imputation_source_version(st.session_state)
+    missing_df = _cached_missingness_summary(_dataset_fingerprint(df), source_version)
 
     missing_preview = missing_df.head(500)
     st.dataframe(missing_preview, width="stretch", hide_index=True)

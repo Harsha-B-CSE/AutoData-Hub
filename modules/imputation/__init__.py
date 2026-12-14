@@ -7,6 +7,8 @@ from modules.imputation.imputer import (
     BenchmarkResult,
     ImputationStrategy,
     MissingValueImputer,
+    classify_hybrid_column,
+    evaluate_distribution_fidelity,
     impute_missing_values,
 )
 from modules.imputation.categorical_imputer import CategoricalClassifierImputer
@@ -18,6 +20,8 @@ __all__ = [
     "BenchmarkResult",
     "MissingValueImputer",
     "impute_missing_values",
+    "evaluate_distribution_fidelity",
+    "classify_hybrid_column",
     "CategoricalClassifierImputer",
     "ImputationEngine",
 ]

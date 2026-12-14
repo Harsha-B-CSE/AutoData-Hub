@@ -41,14 +41,14 @@ def test_switch_active_modality_purges_heavy_buffers_and_keeps_metadata():
     assert result["active_modality"] == "image"
     assert state["active_modality"] == "image"
     for heavy_key in (
-        "imputed_df",
-        "anomaly_df",
-        "cleaned_df",
         "voice_enhanced_audio",
         "voice_raw_audio",
         "video_custom_preview_frame",
     ):
         assert heavy_key not in state
+    # Canonical tabular DataFrames must survive a modality switch.
+    for canonical_key in ("imputed_df", "anomaly_df", "cleaned_df"):
+        assert canonical_key in state
     # The newly active modality's buffers are kept.
     assert "image_restored_bgr" in state
     # Lightweight paths, datasets, and config survive.

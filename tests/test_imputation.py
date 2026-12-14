@@ -17,6 +17,7 @@ from modules.imputation import (
     impute_missing_values,
 )
 from modules.imputation.engine import MissingValueImputer as EngineMissingValueImputer
+from modules.imputation.imputer import MAX_FULL_KNN_ROWS
 from utils.ast_sandbox import validate_code
 
 
@@ -323,3 +324,126 @@ def test_mice_rf_replay_serializes_runtime_estimator_configuration():
     assert "max_depth=6" in code
     assert "random_state=42" in code
     assert "n_jobs=-1" in code
+
+
+def test_total_missing_zero_fast_path_skips_cv():
+    """total_missing == 0 must skip CV benchmarking and return immediately."""
+    df = pd.DataFrame({
+        "a": [1.0, 2.0, 3.0],
+        "b": [4.0, 5.0, 6.0],
+        "cat": ["x", "y", "z"],
+    })
+
+    result = impute_missing_values(
+        df,
+        strategy=ImputationStrategy.AUTO_CV,
+        add_mnar_indicators=False,
+    )
+
+    assert result.status == ExecutionStatus.SUCCESS
+    assert result.transformed_df is not None
+    assert not result.transformed_df.isna().any().any()
+    # CV benchmarking skipped: no benchmark scores produced
+    assert result.metadata.get("benchmark_scores") == {}
+    assert any("100% complete" in entry for entry in result.audit_log)
+
+    # Immutability of the source frame
+    assert df["a"].isna().sum() == 0
+    assert df["b"].isna().sum() == 0
+
+
+def test_large_dataset_chunked_knn_auto_cv_no_nxn_matrix(monkeypatch):
+    """6000-row dataset must impute via chunked KNN without an NxN distance matrix."""
+    from sklearn.impute import KNNImputer
+
+    rng = np.random.RandomState(42)
+    n = 6000
+    df = pd.DataFrame({
+        "f1": rng.normal(size=n),
+        "f2": rng.normal(size=n),
+        "f3": rng.normal(size=n),
+    })
+    mask = rng.rand(n) < 0.1
+    df.loc[mask, "f1"] = np.nan
+
+    seen = {"max_fit_rows": 0}
+    original_fit = KNNImputer.fit
+
+    def recording_fit(self, X, y=None):
+        seen["max_fit_rows"] = max(seen["max_fit_rows"], len(X))
+        return original_fit(self, X, y)
+
+    monkeypatch.setattr(KNNImputer, "fit", recording_fit)
+
+    # Chunked KNN on the full 6000-row dataset must succeed without OOM
+    result = impute_missing_values(
+        df,
+        strategy=ImputationStrategy.KNN,
+        add_mnar_indicators=False,
+    )
+    assert result.status == ExecutionStatus.SUCCESS
+    assert not result.transformed_df.isna().any().any()
+    # KNN was fit on at most the subsample cap, never on all 6000 rows
+    assert seen["max_fit_rows"] <= MAX_FULL_KNN_ROWS
+
+    # auto_cv on the same large table (capped at 1500 rows, float32) must succeed
+    imputer = MissingValueImputer(default_strategy=ImputationStrategy.AUTO_CV)
+    bench = imputer.benchmark_dataset(df)
+    assert bench["scores"]
+    assert bench["recommendations"]
+
+
+def test_memory_error_knn_falls_back_to_median(monkeypatch):
+    """A KNN MemoryError must release memory and fall back to median, not crash."""
+    from sklearn.impute import KNNImputer
+
+    df = pd.DataFrame({
+        "a": [1.0, 2.0, np.nan, 4.0, 5.0] * 20,
+        "b": [10.0, np.nan, 30.0, 40.0, 50.0] * 20,
+    })
+
+    def boom(self, X):
+        raise MemoryError("could not allocate 171048960 byte")
+
+    monkeypatch.setattr(KNNImputer, "fit_transform", boom)
+
+    result = impute_missing_values(
+        df,
+        strategy=ImputationStrategy.KNN,
+        add_mnar_indicators=False,
+    )
+
+    assert result.status == ExecutionStatus.SUCCESS
+    assert not result.transformed_df.isna().any().any()
+    assert any(
+        "MemoryError" in entry and "falling back to median" in entry
+        for entry in result.audit_log
+    )
+
+
+def test_memory_error_mice_falls_back_to_median(monkeypatch):
+    """A MICE MemoryError must release memory and fall back to median, not crash."""
+    from sklearn.impute import IterativeImputer
+
+    df = pd.DataFrame({
+        "a": [1.0, 2.0, np.nan, 4.0, 5.0] * 20,
+        "b": [10.0, np.nan, 30.0, 40.0, 50.0] * 20,
+    })
+
+    def boom(self, X):
+        raise MemoryError("could not allocate 171048960 byte")
+
+    monkeypatch.setattr(IterativeImputer, "fit_transform", boom)
+
+    result = impute_missing_values(
+        df,
+        strategy=ImputationStrategy.MICE_RIDGE,
+        add_mnar_indicators=False,
+    )
+
+    assert result.status == ExecutionStatus.SUCCESS
+    assert not result.transformed_df.isna().any().any()
+    assert any(
+        "MemoryError" in entry and "falling back to median" in entry
+        for entry in result.audit_log
+    )

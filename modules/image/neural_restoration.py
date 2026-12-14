@@ -44,6 +44,45 @@ def get_optimal_tile_size(vram_total_mb: int | None = None) -> tuple[int, int]:
     return 768, 32  # > 6 GB (e.g., RTX 3060+)
 
 
+def hann_blend_mask(tile_height: int, tile_width: int, *, floor: float = 1e-4) -> np.ndarray:
+    """2D raised-cosine (Hann) feathering mask for one output tile.
+
+    ``np.outer(np.hanning(tile_h), np.hanning(tile_w))`` in ``float32`` with
+    a safe ``floor`` on the outer border edges (Hann endpoints are zero, so
+    an unfloored mask would discard tile-edge pixels entirely). The mask is
+    smoothly maximal at the tile center and decays toward every edge, which
+    suppresses convolution border artifacts exactly where tiles overlap.
+    """
+    if tile_height <= 0 or tile_width <= 0:
+        raise ValueError("Hann blend mask dimensions must be positive.")
+    mask = np.outer(
+        np.hanning(tile_height), np.hanning(tile_width)
+    ).astype(np.float32)
+    np.maximum(mask, np.float32(floor), out=mask)
+    return mask
+
+
+def _accumulate_hann_tile(
+    accumulator: np.ndarray,
+    weights: np.ndarray,
+    tile_output: np.ndarray,
+    out_x: int,
+    out_y: int,
+    blend_mask: np.ndarray,
+) -> None:
+    """Accumulate one float tile into blended output/weight planes in place.
+
+    The caller deletes its tile buffer right after this returns, so peak
+    memory stays at one tile plus the two full-frame ``float32`` accumulators
+    (zero extra peak VRAM).
+    """
+    tile_height, tile_width = tile_output.shape[:2]
+    weighted = tile_output.astype(np.float32, copy=False) * blend_mask[..., None]
+    accumulator[out_y:out_y + tile_height, out_x:out_x + tile_width] += weighted
+    del weighted
+    weights[out_y:out_y + tile_height, out_x:out_x + tile_width] += blend_mask[..., None]
+
+
 MODEL_REGISTRY = {
     "NAFNet (Fast Denoise/Deblur)": {
         "filename": "nafnet.onnx",
@@ -479,6 +518,7 @@ def _restore_with_session(
         output_weights = np.zeros(
             (output_height, output_width, 1), dtype=np.float32
         )
+        blend_masks: Dict[tuple[int, int], np.ndarray] = {}
         for row_index, y1 in enumerate(y_positions):
             for column_index, x1 in enumerate(x_positions):
                 tile = padded_rgb[
@@ -492,16 +532,21 @@ def _restore_with_session(
                 )
                 oy1 = y1 * graph_scale
                 ox1 = x1 * graph_scale
-                output_accumulator[
-                    oy1:oy1 + tile_output.shape[0],
-                    ox1:ox1 + tile_output.shape[1],
-                ] += tile_output
-                output_weights[
-                    oy1:oy1 + tile_output.shape[0],
-                    ox1:ox1 + tile_output.shape[1],
-                ] += 1.0
+                mask_key = tile_output.shape[:2]
+                blend_mask = blend_masks.get(mask_key)
+                if blend_mask is None:
+                    blend_mask = hann_blend_mask(mask_key[0], mask_key[1])
+                    blend_masks[mask_key] = blend_mask
+                _accumulate_hann_tile(
+                    output_accumulator, output_weights, tile_output, ox1, oy1, blend_mask
+                )
+                if tile_output is not first_output:
+                    del tile_output
+        del blend_masks
         del first_output, padded_rgb
-        np.maximum(output_weights, 1.0, out=output_weights)
+        # Normalize by the accumulated Hann weight sum (floored, never 1.0:
+        # single-coverage border pixels legitimately carry weights < 1).
+        np.maximum(output_weights, 1e-4, out=output_weights)
         output_accumulator /= output_weights
         del output_weights
         output_crop = output_accumulator[
@@ -589,6 +634,7 @@ def _restore_with_session(
         "tile_overlap": (
             int(MODEL_REGISTRY[model_name].get("tile_overlap", 0)) if tiled else 0
         ),
+        "tile_blending": "hann_2d" if tiled else "none",
     }
 
 
@@ -633,44 +679,42 @@ def _run_pytorch_darkir(
         rgb = cv2.copyMakeBorder(rgb, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
     padded_h, padded_w = rgb.shape[:2]
     
-    # Process tiles with overlap
+    # Process tiles with overlap, blended by the shared 2D Hann mask.
     stride = tile_size - 2 * overlap
     output = np.zeros((padded_h, padded_w, 3), dtype=np.float32)
     weights = np.zeros((padded_h, padded_w, 1), dtype=np.float32)
-    
-    # Feather kernel for overlap blending
-    feather = np.linspace(0, 1, overlap, dtype=np.float32)
-    feather_kernel = np.outer(feather, feather)[..., None]
-    
+    blend_mask = hann_blend_mask(tile_size, tile_size)
+
+    def _tile_positions(length: int) -> list[int]:
+        if length <= tile_size:
+            return [0]
+        positions = list(range(0, length - tile_size + 1, stride))
+        final_position = length - tile_size
+        if positions[-1] != final_position:
+            positions.append(final_position)
+        return positions
+
     with torch.no_grad():
         autocast = torch.autocast(device_type="cuda", dtype=torch.float16) if device.type == "cuda" else torch.no_grad()
         with autocast:
-            for y in range(0, padded_h - tile_size + 1, stride):
-                for x in range(0, padded_w - tile_size + 1, stride):
+            for y in _tile_positions(padded_h):
+                for x in _tile_positions(padded_w):
                     tile = rgb[y:y+tile_size, x:x+tile_size]
                     tile_tensor = torch.from_numpy(tile.transpose(2, 0, 1)).unsqueeze(0).float() / 255.0
                     tile_tensor = tile_tensor.to(device, non_blocking=True)
-                    
+
                     out_tile = model(tile_tensor)
                     out_tile = out_tile[0].cpu().float().numpy().transpose(1, 2, 0)
-                    out_tile = np.clip(out_tile, 0.0, 1.0)
-                    
-                    # Apply feathering at overlap regions
-                    if y > 0:
-                        out_tile[:overlap] *= feather_kernel
-                    if y + tile_size < padded_h:
-                        out_tile[-overlap:] *= feather_kernel[::-1]
-                    if x > 0:
-                        out_tile[:, :overlap] *= feather_kernel.T
-                    if x + tile_size < padded_w:
-                        out_tile[:, -overlap:] *= feather_kernel.T[::-1]
-                    
-                    output[y:y+tile_size, x:x+tile_size] += out_tile
-                    weights[y:y+tile_size, x:x+tile_size] += 1.0
-    
-    # Normalize and crop
-    np.maximum(weights, 1.0, out=weights)
+                    del tile_tensor
+                    out_tile = np.clip(out_tile, 0.0, 1.0).astype(np.float32, copy=False)
+
+                    _accumulate_hann_tile(output, weights, out_tile, x, y, blend_mask)
+                    del out_tile
+
+    # Normalize by the accumulated Hann weight sum and crop.
+    np.maximum(weights, 1e-4, out=weights)
     output /= weights
+    del weights, blend_mask
     output = output[:original_height, :original_width]
     
     # Convert to uint8 BGR
@@ -691,6 +735,7 @@ def _run_pytorch_darkir(
         "post_resized": scale_factor != 1,
         "tiled": True,
         "tile_overlap": overlap,
+        "tile_blending": "hann_2d",
     }
 
 

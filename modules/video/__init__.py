@@ -14,7 +14,11 @@ from .keyframe_extractor import (
     open_video_source,
     probe_video_metadata,
 )
-from .pipeline_video import VideoTransformResult, process_video_pipeline
+from .pipeline_video import (
+    VideoTransformResult,
+    build_video_lineage_manifest,
+    process_video_pipeline,
+)
 from .scene_detector import (
     DEFAULT_SCENE_CUT_THRESHOLD,
     SceneCut,
@@ -23,26 +27,32 @@ from .scene_detector import (
     detect_scenes,
 )
 from .temporal_blur import (
+    MotionCompensatedTemporalFilter,
     analyze_video_blur,
     classify_temporal_blur,
     compute_farneback_flow_magnitude,
 )
+from .video_encoder import compute_adaptive_crf, compute_motion_complexity_tier
 
 __all__ = [
     "DEFAULT_EMA_ALPHA",
     "DEFAULT_SCENE_CUT_THRESHOLD",
     "MAX_MEMORY_BUDGET_BYTES",
     "ExtractedKeyframe",
+    "MotionCompensatedTemporalFilter",
     "SceneCut",
     "TemporalColorStabilizer",
     "VideoMetadata",
     "VideoTransformResult",
     "analyze_video_blur",
     "apply_temporal_color_balance",
+    "build_video_lineage_manifest",
     "classify_temporal_blur",
     "compare_histograms_pearson",
+    "compute_adaptive_crf",
     "compute_farneback_flow_magnitude",
     "compute_hsv_histogram",
+    "compute_motion_complexity_tier",
     "detect_scenes",
     "extract_keyframes",
     "iter_video_frames",

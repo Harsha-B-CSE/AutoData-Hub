@@ -1,4 +1,4 @@
-from .profiler import ImageProfiler, profile_image, profile_image_dataset
+from .profiler import ImageProfiler, assess_image_quality, profile_image, profile_image_dataset
 from .transforms import resize_image, crop_image, rotate_image, flip_image
 from .filters import convert_color_space, apply_filter, enhance_contrast
 from .augmentor import augment_image
@@ -37,6 +37,7 @@ from .color_engine import (
 from .neural_restoration import (
     MODEL_REGISTRY,
     get_neural_model_status,
+    hann_blend_mask,
     prepare_pytorch_vision_tensor,
     run_neural_restoration,
 )
@@ -44,10 +45,13 @@ from .pipeline_image import (
     GradeSettings,
     ImagePipelineBuffer,
     bind_image_buffer,
+    build_image_lineage_manifest,
+    run_image_pipeline,
 )
 
 __all__ = [
     "ImageProfiler",
+    "assess_image_quality",
     "profile_image",
     "profile_image_dataset",
     "resize_image",
@@ -85,9 +89,12 @@ __all__ = [
     "compute_white_balance_gains",
     "MODEL_REGISTRY",
     "get_neural_model_status",
+    "hann_blend_mask",
     "prepare_pytorch_vision_tensor",
     "run_neural_restoration",
     "GradeSettings",
     "ImagePipelineBuffer",
     "bind_image_buffer",
+    "build_image_lineage_manifest",
+    "run_image_pipeline",
 ]

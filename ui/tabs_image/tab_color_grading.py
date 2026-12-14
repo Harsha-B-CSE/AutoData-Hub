@@ -12,6 +12,14 @@ from ui.theme import badge
 from ui.utils_ux import render_tab_guidance_header
 
 
+def _rerun_full_app() -> None:
+    """Refresh sibling tabs (Focus, Restoration, Export) after committing pixels."""
+    try:
+        st.rerun(scope="app")
+    except TypeError:  # Older Streamlit builds without scoped reruns.
+        st.rerun()
+
+
 def render_tab_color(uploaded_file) -> None:
     """Render auto white balance and ASC CDL Lift-Gamma-Gain color grading."""
     del uploaded_file
@@ -28,6 +36,10 @@ def render_tab_color(uploaded_file) -> None:
     if buffer is None:
         st.info("Select a decodable image to configure color grading.")
         return
+
+    flash_message = st.session_state.pop("image_color_flash_message", None)
+    if flash_message:
+        st.success(flash_message)
 
     restored_active = buffer.restored_bgr is not None
     base_badge = (
@@ -137,7 +149,11 @@ def render_tab_color(uploaded_file) -> None:
         bind_image_buffer(st.session_state, buffer)
         del graded
         release_cuda_workspace()
-        st.success(f"Applied color pipeline (WB={wb_method}, preset={preset}).")
+        st.session_state["image_color_flash_message"] = (
+            f"Applied color pipeline (WB={wb_method}, preset={preset})."
+        )
+        # Focus, Restoration, and Export must see the committed grade.
+        _rerun_full_app()
     elif settings != current:
         # A pending grade changes the final pixels, so any cached export is stale.
         st.session_state.pop("image_export_zip_bytes", None)

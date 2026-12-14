@@ -45,6 +45,13 @@ from core.modality_lifecycle import (
     release_cuda_workspace,
     switch_active_modality,
 )
+from core.lineage import (
+    ENGINE_VERSION,
+    PipelineManifest,
+    compute_artifact_sha256,
+    compute_dataframe_sha256,
+    detect_hardware_tier,
+)
 
 __all__ = [
     # Model Registry & Fallback Resolution
@@ -84,4 +91,10 @@ __all__ = [
     "MODALITY_BUFFER_KEYS",
     "switch_active_modality",
     "release_cuda_workspace",
+    # Unified Pipeline Lineage
+    "ENGINE_VERSION",
+    "PipelineManifest",
+    "compute_artifact_sha256",
+    "compute_dataframe_sha256",
+    "detect_hardware_tier",
 ]

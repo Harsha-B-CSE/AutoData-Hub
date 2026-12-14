@@ -8,6 +8,7 @@ from heapq import merge
 from itertools import chain
 from operator import itemgetter
 from pathlib import Path
+from typing import Any, Dict
 
 import av
 import cv2
@@ -32,6 +33,57 @@ _INPUT_OPTIONS = {
     "format_whitelist": "mov,mp4,m4a,3gp,3g2,mj2,avi,matroska,webm,mpeg,mpegts",
     "max_streams": "16", "max_pixels": str(_MAX_PIXELS), "threads": "1", "err_detect": "explode",
 }
+
+
+def _clamp01(value: Any) -> float:
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not value == value:  # NaN
+        return 0.0
+    return min(max(value, 0.0), 1.0)
+
+
+def compute_adaptive_crf(motion_score: float, spatial_complexity: float, base_crf: int = 20) -> int:
+    """Content-adaptive CRF: high motion/detail -> low CRF, static -> high CRF, within [16, 26]."""
+    motion = _clamp01(motion_score)
+    spatial = _clamp01(spatial_complexity)
+    combined = min(1.0, (motion + spatial) / 2.0)
+    base = min(max(int(base_crf), 16), 26)
+    # combined=1 -> 16 (low CRF, high bitrate), combined=0 -> 26 (high CRF).
+    crf = base + (1.0 - combined) * (26 - base) - combined * (base - 16)
+    crf = int(round(crf))
+    return int(min(26, max(16, crf)))
+
+
+def compute_motion_complexity_tier(motion_score: float, spatial_complexity: float) -> str:
+    """Classify the run's motion/spatial complexity as high, medium, or low."""
+    combined = min(1.0, (_clamp01(motion_score) + _clamp01(spatial_complexity)) / 2.0)
+    if combined >= 0.66:
+        return "high"
+    if combined <= 0.33:
+        return "low"
+    return "medium"
+
+
+def record_adaptive_crf_metadata(metrics: Dict[str, Any]) -> None:
+    """Record ``selected_crf`` and ``motion_complexity_tier`` in encoder run metadata."""
+    if not isinstance(metrics, dict):
+        return
+    if "selected_crf" not in metrics:
+        motion = metrics.get("motion_score")
+        spatial = metrics.get("spatial_complexity")
+        if motion is not None and spatial is not None:
+            metrics["selected_crf"] = compute_adaptive_crf(
+                motion, spatial, base_crf=int(metrics.get("base_crf", 20))
+            )
+    if "selected_crf" in metrics:
+        metrics["selected_crf"] = int(metrics["selected_crf"])
+        if "motion_complexity_tier" not in metrics:
+            metrics["motion_complexity_tier"] = compute_motion_complexity_tier(
+                metrics.get("motion_score", 0.0), metrics.get("spatial_complexity", 0.0)
+            )
 
 
 def _decoded(media, stream):
@@ -186,13 +238,15 @@ def encode_processed_video(
     preset: str | None = None,
     output_scale: float | None = None,
     output_fps: float | None = None,
-) -> None:
+) -> Dict[str, Any]:
     """Encode all frames of the primary video and preserve its primary audio on a shared clock.
 
     `destination` must be an absent or empty private staging MP4, never a published file.
     Sampling caps are not encoding caps. Decode errors, inconsistent timing and safety limits
     raise instead of returning a shortened deliverable. CRF, encoder preset, output scale,
     and an optional FPS cap are read from an explicit argument or the pipeline metrics.
+    Returns encoder metadata including the effective ``selected_crf`` and
+    ``motion_complexity_tier``.
     """
     source_path, destination = Path(source_path), Path(destination)
     if not source_path.is_file() or not 0 < source_path.stat().st_size <= MAX_UPLOAD_BYTES:
@@ -218,8 +272,33 @@ def encode_processed_video(
         "temperature": float(metrics.get("temperature", 0.0)),
         "tint": float(metrics.get("tint", 0.0)),
     })
-    quality = int(crf if crf is not None else metrics.get("output_crf", 21))
+    record_adaptive_crf_metadata(metrics)
+    selected_metric = metrics.get("selected_crf")
+    if crf is not None:
+        quality = int(crf)
+        adaptive_applied = False
+    elif (
+        str(metrics.get("processing_tier", "")).lower() == "tier2"
+        and selected_metric is not None
+    ):
+        # Tier-2 is the restoration/quality path: spend content-adaptive
+        # bitrate where motion/detail need it and shrink static shots.
+        quality = int(selected_metric)
+        adaptive_applied = True
+    else:
+        # Preserve the historical Tier-1 default: the run's configured CRF.
+        quality = int(metrics.get("output_crf", 21))
+        adaptive_applied = False
     quality = max(0, min(51, quality))
+    selected_crf = int(metrics.get("selected_crf", quality))
+    motion_complexity_tier = str(
+        metrics.get("motion_complexity_tier")
+        or compute_motion_complexity_tier(
+            metrics.get("motion_score", 0.0), metrics.get("spatial_complexity", 0.0)
+        )
+    )
+    metrics.setdefault("selected_crf", selected_crf)
+    metrics.setdefault("motion_complexity_tier", motion_complexity_tier)
     encoder_preset = str(preset or metrics.get("output_preset") or "veryfast")
     scale = float(output_scale if output_scale is not None else metrics.get("output_scale", 1.0))
     if not np.isfinite(scale) or not (0.05 <= scale <= 1.0):
@@ -340,3 +419,10 @@ def encode_processed_video(
         except BaseException:
             destination.unlink(missing_ok=True)
             raise
+
+    return {
+        "selected_crf": int(selected_crf),
+        "motion_complexity_tier": motion_complexity_tier,
+        "adaptive_crf_applied": bool(adaptive_applied),
+        "output_crf": int(quality),
+    }

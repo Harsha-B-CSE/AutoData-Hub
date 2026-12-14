@@ -13,11 +13,12 @@ from typing import MutableMapping
 
 VALID_MODALITIES = ("tabular", "image", "voice", "video")
 
-# Heavy buffers owned by each modality. Datasets, paths, metrics, and user
-# configuration keys are intentionally absent because they must survive a
-# modality switch.
+# Heavy temporary buffers owned by each modality. Datasets, canonical
+# processed artifacts, paths, metrics, and user configuration keys are
+# intentionally absent because they must survive a modality switch. Only
+# disposable preview/intermediate buffers that can be regenerated belong here.
 MODALITY_BUFFER_KEYS: dict[str, tuple[str, ...]] = {
-    "tabular": ("imputed_df", "anomaly_df", "cleaned_df"),
+    "tabular": (),
     "image": (
         "image_restored_bgr",
         "image_original_bgr",
@@ -26,6 +27,39 @@ MODALITY_BUFFER_KEYS: dict[str, tuple[str, ...]] = {
     "voice": ("voice_enhanced_audio", "voice_raw_audio"),
     "video": ("video_custom_preview_frame",),
 }
+
+# Canonical application state that must never be released by a modality
+# switch. Protected even if a future buffer list accidentally includes one of
+# these keys, so the active dataset/artifact cannot be wiped by tab movement.
+CANONICAL_STATE_KEYS: frozenset[str] = frozenset({
+    "dataset_versions",
+    "module_results",
+    "transform_results",
+    "action_ledger",
+    "audit_logs",
+    "active_version",
+    "current_filename",
+    "imputed_df",
+    "anomaly_df",
+    "cleaned_df",
+    "working_df",
+    "image_dataset",
+    "image_buffer",
+    "image_buffers",
+    "image_recipes",
+    "processed_image_bgr",
+    "image_restoration_metadata",
+    "image_export_result",
+    "image_export_zip_bytes",
+    "voice_dataset",
+    "voice_loaded_audio",
+    "voice_transform_result",
+    "video_dataset",
+    "video_transform_result",
+    "video_output_path",
+    "video_zip_path",
+    "video_artifact_signatures",
+})
 
 
 def release_cuda_workspace() -> None:
@@ -81,6 +115,8 @@ def switch_active_modality(
             if modality == new_modality:
                 continue
             for key in keys:
+                if key in CANONICAL_STATE_KEYS:
+                    continue
                 if key in session_state:
                     try:
                         del session_state[key]

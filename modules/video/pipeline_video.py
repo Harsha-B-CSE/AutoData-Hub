@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import os
 import tempfile
 import time
@@ -57,6 +58,7 @@ from modules.video.scene_detector import (
     compare_histograms_pearson,
 )
 from modules.video.temporal_blur import (
+    MotionCompensatedTemporalFilter,
     classify_temporal_blur,
     compute_farneback_flow_magnitude,
     evaluate_sharpness_laplacian,
@@ -71,6 +73,107 @@ class VideoTransformResult(TransformResult):
     fps: float = 30.0
     execution_time_ms: float = 0.0
     module_result: ModuleResult | None = None
+
+
+# References that map a measured statistic onto the normalized [0, 1] score
+# consumed by the content-adaptive CRF selector.
+_MOTION_FLOW_REFERENCE_PX = 12.0
+_SPATIAL_LAPLACIAN_REFERENCE = 500.0
+
+
+def _file_sha256(path: Path) -> str:
+    """Stream a source file into SHA-256 with a bounded read buffer."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_video_lineage_manifest(
+    result: "VideoTransformResult",
+    source_name: str = "",
+) -> Any:
+    """Build a ``PipelineManifest`` (modality ``video``) for one video run.
+
+    Captures the deterministic source ``input_sha256``, processing tier,
+    content-adaptive ``selected_crf``, temporal consistency gain, and the
+    color/restoration parameters that produced the deliverable.
+    """
+    from core.lineage import PipelineManifest
+
+    metrics: Dict[str, Any] = {}
+    if getattr(result, "module_result", None) is not None:
+        metrics = dict(result.module_result.metrics or {})
+    metadata = dict(getattr(result, "metadata", None) or {})
+
+    input_sha256 = str(metrics.get("input_sha256") or metadata.get("input_sha256") or "")
+
+    def _int_or(value: Any, fallback: int) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return int(fallback)
+
+    selected_crf = _int_or(
+        metrics.get("selected_crf", metrics.get("output_crf", 20)), 20
+    )
+    parameters = {
+        "processing_tier": str(metrics.get("processing_tier") or "tier1"),
+        "neural_model": metrics.get("neural_model"),
+        "selected_crf": min(26, max(16, selected_crf)),
+        "output_crf": _int_or(metrics.get("output_crf", 20), 20),
+        "motion_complexity_tier": str(
+            metrics.get("motion_complexity_tier") or "low"
+        ),
+        "temporal_stabilize": bool(metrics.get("temporal_stabilize", False)),
+        "temporal_consistency_gain": metrics.get("temporal_consistency_gain", 0.0),
+        "color_preset": metrics.get("color_preset"),
+        "apply_grading": bool(metrics.get("apply_grading", False)),
+        "lift": metrics.get("lift"),
+        "gamma": metrics.get("gamma"),
+        "gain": metrics.get("gain"),
+        "saturation": metrics.get("saturation"),
+        "exposure": metrics.get("exposure"),
+        "contrast": metrics.get("contrast"),
+        "temperature": metrics.get("temperature"),
+        "tint": metrics.get("tint"),
+        "ema_alpha": metrics.get("ema_alpha"),
+        "white_balance_method": metrics.get("white_balance_method"),
+        "scene_cut_threshold": metrics.get("scene_cut_threshold"),
+        "sharpness_threshold": metrics.get("sharpness_threshold", 100.0),
+        "motion_threshold": metrics.get("motion_threshold", 2.0),
+        "sample_every_n_frames": metrics.get("sample_every_n_frames"),
+        "output_scale": metrics.get("output_scale"),
+        "output_fps": metrics.get("output_fps"),
+        "analysis_width": metrics.get("analysis_width"),
+        "analysis_height": metrics.get("analysis_height"),
+        "source_name": str(source_name or metrics.get("source_name") or ""),
+    }
+    quality_delta = {
+        "temporal_consistency_gain": metrics.get("temporal_consistency_gain", 0.0),
+        "temporal_blend_frames": metrics.get("temporal_blend_frames"),
+        "motion_score": metrics.get("motion_score"),
+        "spatial_complexity": metrics.get("spatial_complexity"),
+        "mean_flow_magnitude": metrics.get("mean_flow_magnitude"),
+        "mean_laplacian_variance": metrics.get("mean_laplacian_variance"),
+        "sampled_frames": metrics.get("sampled_frames"),
+        "coverage_ratio": metrics.get("coverage_ratio"),
+    }
+    snippet = (
+        "from modules.video.pipeline_video import process_video_pipeline\n"
+        f"result = process_video_pipeline(source_path, "
+        f"processing_tier={parameters['processing_tier']!r}, "
+        f"temporal_stabilize={parameters['temporal_stabilize']!r}, "
+        f"crf={parameters['output_crf']!r})"
+    )
+    return PipelineManifest(
+        modality="video",
+        input_sha256=input_sha256,
+        parameters=parameters,
+        quality_delta=quality_delta,
+        reproducible_snippet=snippet,
+    )
 
 
 def get_video_processing_estimate(
@@ -167,6 +270,7 @@ def process_video_pipeline(
     neural_model: str = "Real-ESRGAN (4x Super-Res)",
     dataset_version: str = "video_upload",
     output_path: str | Path | None = None,
+    temporal_stabilize: bool | None = None,
 ) -> VideoTransformResult:
     """Run streaming decode -> per-frame process -> streaming encode (constant O(1) RAM)."""
     started = time.perf_counter()
@@ -203,6 +307,7 @@ def process_video_pipeline(
         # Stage source and run preflight validation (cv2-based, catches dimension issues before decode)
         with open_video_source(video_source, memory_budget_bytes=memory_budget_bytes) as (path, name):
             path = Path(path)
+            input_sha256 = _file_sha256(path)
             source_buffer_bytes = path.stat().st_size if not isinstance(video_source, (str, os.PathLike)) else 0
             
             # Preflight: open with cv2 directly (validates dimensions, frame layout, budget before any decode)
@@ -363,6 +468,15 @@ def process_video_pipeline(
             if neural_fallback_reason:
                 restore = False
 
+        # Phase 4: motion-compensated temporal stabilization (rolling 2-frame window).
+        # Defaults to enabled for Tier-2 neural runs.
+        if temporal_stabilize is None:
+            temporal_stabilize = requested_tier == "tier2"
+        temporal_stabilize = bool(temporal_stabilize)
+        temporal_filter = MotionCompensatedTemporalFilter() if temporal_stabilize else None
+        temporal_prev_frame = None
+        temporal_blend_frames = 0
+
         # Stream frames with computed capacity limit
         for extracted in stream_video_frames(
             video_source,
@@ -439,7 +553,15 @@ def process_video_pipeline(
                 lift=lift, gamma=gamma, gain=gain, saturation=saturation, preset=preset,
                 exposure=exposure, contrast=contrast, temperature=temperature, tint=tint,
             )
-            
+
+            # Phase 4: motion-compensated temporal blending over the rolling
+            # 2-frame window (prev_restored_bgr + curr_restored_bgr).
+            if temporal_filter is not None:
+                if temporal_prev_frame is not None:
+                    output_frame = temporal_filter.step(temporal_prev_frame, output_frame)
+                    temporal_blend_frames += 1
+                temporal_prev_frame = output_frame
+
             # Write to encode pipe
             if stdin_writer is not None:
                 # Ensure correct output size
@@ -458,6 +580,9 @@ def process_video_pipeline(
             del frame_bgr, output_frame, curr_hist
             frame_bgr = None
             output_frame = None
+
+        # Release the rolling-window frame reference once streaming finishes.
+        temporal_prev_frame = None
 
         # Determine sampling stop reason from progress dict
         frames_scanned = progress["frames_scanned"]
@@ -568,7 +693,35 @@ def process_video_pipeline(
 
         mean_laplacian = sum_laplacian / yielded_idx if yielded_idx else 0.0
         mean_flow = sum_flow / yielded_idx if yielded_idx else 0.0
-        
+
+        # Phase 4 metrics: temporal consistency gain and content-adaptive CRF.
+        # The filter's mean effective alpha is the fraction of flicker energy
+        # suppressed on average; scene cuts contribute zero by construction.
+        temporal_consistency_gain = (
+            float(temporal_filter.mean_effective_alpha)
+            if temporal_filter is not None and yielded_idx
+            else 0.0
+        )
+        temporal_scene_cut_resets = (
+            int(temporal_filter.scene_cut_steps) if temporal_filter is not None else 0
+        )
+        motion_score = (
+            float(np.clip(mean_flow / _MOTION_FLOW_REFERENCE_PX, 0.0, 1.0))
+            if yielded_idx
+            else 0.0
+        )
+        spatial_complexity = (
+            float(np.clip(mean_laplacian / _SPATIAL_LAPLACIAN_REFERENCE, 0.0, 1.0))
+            if yielded_idx
+            else 0.0
+        )
+        from modules.video.video_encoder import compute_adaptive_crf, compute_motion_complexity_tier
+
+        selected_crf = compute_adaptive_crf(
+            motion_score, spatial_complexity, base_crf=int(crf)
+        )
+        motion_complexity_tier = compute_motion_complexity_tier(motion_score, spatial_complexity)
+
         actions.append(
             TransformationAction(
                 step_id=3,
@@ -704,6 +857,8 @@ def process_video_pipeline(
             "sharp_frames": blur_counts["sharp"],
             "motion_blur_frames": blur_counts["motion_blur"],
             "defocus_blur_frames": blur_counts["defocus_blur"],
+            "sharpness_threshold": float(sharpness_threshold),
+            "motion_threshold": float(motion_threshold),
             "mean_laplacian_variance": mean_laplacian,
             "mean_flow_magnitude": mean_flow,
             "ema_alpha": float(ema_alpha),
@@ -719,6 +874,15 @@ def process_video_pipeline(
             "temperature": float(temperature),
             "tint": float(tint),
             "output_crf": int(crf),
+            "selected_crf": int(selected_crf),
+            "motion_score": float(motion_score),
+            "spatial_complexity": float(spatial_complexity),
+            "motion_complexity_tier": str(motion_complexity_tier),
+            "temporal_consistency_gain": float(temporal_consistency_gain),
+            "temporal_blend_frames": int(temporal_blend_frames),
+            "temporal_scene_cut_resets": int(temporal_scene_cut_resets),
+            "temporal_stabilize": bool(temporal_stabilize),
+            "input_sha256": str(input_sha256),
             "output_preset": output_preset,
             "output_scale": float(output_scale),
             "output_fps": float(output_fps) if output_fps is not None else None,
@@ -802,6 +966,7 @@ def process_video_pipeline(
             module_result=module_result,
             metadata={
                 "metrics": metrics,
+                "input_sha256": input_sha256,
                 "sampled_frames": yielded_idx,
                 "total_frames": coverage_total_frames,
                 "coverage_ratio": coverage_ratio,
