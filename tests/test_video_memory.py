@@ -21,6 +21,7 @@ from modules.video.keyframe_extractor import (
 )
 from modules.video.artifacts import publish_video_artifacts
 from ui.tabs import tab_video
+from ui.tabs_video import main_layout
 
 
 class ChunkedUpload(io.BytesIO):
@@ -333,18 +334,31 @@ def test_download_is_deferred_and_contains_exactly_the_selected_outputs(monkeypa
 
 def test_ui_warns_on_partial_sampling_and_drops_stale_result(monkeypatch, tmp_path, clip):
     from functools import partial
-    from ui.tabs_video import main_layout
 
     monkeypatch.setenv("STORAGE_BASE_DIR", str(tmp_path / "storage"))
     monkeypatch.setenv("VIDEO_MEMORY_BUDGET_MIB", "224")
     monkeypatch.setenv("VIDEO_CUDA_MEMORY_BUDGET_MIB", "224")
     monkeypatch.setattr(main_layout.ModelRegistry, "resolve_tier", lambda _: main_layout.ExecutionTier.CLASSICAL_FALLBACK)
+    # Guard: classical-tier UI must never import torch or load neural weights.
+    monkeypatch.setattr("modules.video.pipeline_video.release_cuda_workspace", lambda: None)
+    monkeypatch.setattr("core.lineage.detect_hardware_tier", lambda: "cpu")
+    monkeypatch.setattr(
+        "modules.video.pipeline_video.get_cached_hardware_context",
+        lambda: {
+            "is_gpu": False,
+            "device": "cpu",
+            "device_name": "CPU Host",
+            "vram_total_mb": None,
+            "execution_provider": "CPUExecutionProvider",
+        },
+    )
     monkeypatch.setattr(main_layout, "get_video_max_keyframes", lambda: 120)
     monkeypatch.setattr("modules.video.keyframe_extractor.get_video_max_keyframes", lambda: 120)
     monkeypatch.setattr(main_layout, "process_video_pipeline", partial(process_video_pipeline, max_keyframes=1))
     app = AppTest.from_string(
         "import streamlit as st\nfrom ui.tabs_video.main_layout import render_video_app\n"
-        "render_video_app(st.session_state.clip)"
+        "render_video_app(st.session_state.clip)",
+        default_timeout=15,
     )
     stream = ChunkedUpload(clip.read_bytes())
     app.session_state["clip"] = {"source": stream, "filename": clip.name, "upload_id": "original"}

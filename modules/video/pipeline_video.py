@@ -65,6 +65,60 @@ from modules.video.temporal_blur import (
 )
 
 
+def _available_host_bytes() -> int | None:
+    """Return available system RAM in bytes, or None if psutil unavailable."""
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        return None
+
+
+def _video_neural_budget_reason(
+    analysis_w: int,
+    analysis_h: int,
+    neural_scale: int,
+    memory_budget_bytes: int,
+    safety_factor: float = 0.5,
+) -> str | None:
+    """Return why the neural workspace does not fit, or None when it fits.
+
+    Estimates the float32 tensor memory for super-resolution on a frame and
+    distinguishes the host-RAM limit from the configured video memory budget.
+    """
+    # Float32 tensor: (H * scale, W * scale, 3) * 4 bytes
+    workspace_bytes = analysis_h * analysis_w * 3 * 4 * (neural_scale ** 2)
+    # Add safety margin for intermediate tensors (attention layers, etc.)
+    workspace_bytes = int(workspace_bytes * 3)  # 3x for intermediate activations
+
+    available = _available_host_bytes()
+    if available is not None and workspace_bytes > available * safety_factor:
+        return "neural_workspace_exceeds_available_ram"
+
+    # Also check against the video memory budget
+    if workspace_bytes > memory_budget_bytes * safety_factor:
+        return "neural_workspace_exceeds_budget"
+
+    return None
+
+
+def _check_video_neural_budget(
+    analysis_w: int,
+    analysis_h: int,
+    neural_scale: int,
+    memory_budget_bytes: int,
+    safety_factor: float = 0.5,
+) -> bool:
+    """Return True if the neural workspace fits in available RAM/VRAM."""
+    return (
+        _video_neural_budget_reason(
+            analysis_w, analysis_h, neural_scale, memory_budget_bytes, safety_factor
+        )
+        is None
+    )
+
+
 @dataclass
 class VideoTransformResult(TransformResult):
     """Video-specialized TransformResult preserving standard core dataclass fields."""
@@ -454,19 +508,48 @@ def process_video_pipeline(
         
         # Restore neural if tier2
         restore = requested_tier == "tier2"
+        tier2_failed = False
         if requested_tier == "tier2":
+            # Check if neural workspace fits in available RAM/VRAM before attempting
+            budget_allowed = (
+                _check_video_neural_budget(
+                    analysis_w, analysis_h, neural_native_scale, memory_budget_bytes
+                )
+                if neural_native_scale
+                else True
+            )
+            budget_reason = (
+                None
+                if budget_allowed
+                else (
+                    _video_neural_budget_reason(
+                        analysis_w, analysis_h, neural_native_scale, memory_budget_bytes
+                    )
+                    or "neural_workspace_exceeds_budget"
+                )
+            )
+            if budget_reason:
+                neural_fallback_reason = budget_reason
+                restore = False
+                tier2_failed = True
+                audit_log.append(
+                    f"[VIDEO] Tier-2 neural workspace ({analysis_w}x{analysis_h}x{neural_native_scale} float32) "
+                    f"exceeds available RAM/VRAM; falling back to Tier-1 Classical."
+                )
+            
             # Quick check: try one neural inference to see if it works
             # Non-blocking: if model status check fails, still attempt inference (monkeypatched tests may bypass this)
-            try:
-                from modules.image.neural_restoration import get_neural_model_status
-                model_status = get_neural_model_status(neural_model, execution_context=hardware_ctx)
-                if not model_status["weights_available"] or not model_status["integrity_valid"]:
-                    audit_log.append(f"[VIDEO] Neural model {neural_model} weights not available; attempting inference anyway.")
-            except Exception as exc:
-                audit_log.append(f"[VIDEO] Neural model status check failed: {exc}; attempting inference anyway.")
-            # Also disable if budget check already set a fallback reason
-            if neural_fallback_reason:
-                restore = False
+            if restore:
+                try:
+                    from modules.image.neural_restoration import get_neural_model_status
+                    model_status = get_neural_model_status(neural_model, execution_context=hardware_ctx)
+                    if not model_status["weights_available"] or not model_status["integrity_valid"]:
+                        audit_log.append(f"[VIDEO] Neural model {neural_model} weights not available; attempting inference anyway.")
+                except Exception as exc:
+                    audit_log.append(f"[VIDEO] Neural model status check failed: {exc}; attempting inference anyway.")
+                # Also disable if budget check already set a fallback reason
+                if neural_fallback_reason:
+                    restore = False
 
         # Phase 4: motion-compensated temporal stabilization (rolling 2-frame window).
         # Defaults to enabled for Tier-2 neural runs.
@@ -540,9 +623,19 @@ def process_video_pipeline(
                     else:
                         neural_fallback_reason = str(res.get("fallback_reason", "neural_unavailable"))
                         restore = False  # Stop trying on first fallback
-                except RuntimeError as exc:
-                    neural_fallback_reason = str(exc)
+                except (MemoryError, RuntimeError) as exc:
+                    # Catch OOM: MemoryError (numpy/onnxruntime), RuntimeError (CUDA OOM)
+                    exc_str = str(exc).lower()
+                    if "out of memory" in exc_str or "oom" in exc_str or isinstance(exc, MemoryError):
+                        neural_fallback_reason = "out_of_memory"
+                        audit_log.append(
+                            f"[VIDEO] Tier-2 neural OOM on frame {frame_idx}: {exc}; "
+                            f"falling back to Tier-1 Classical for remaining frames."
+                        )
+                    else:
+                        neural_fallback_reason = str(exc)
                     restore = False
+                    tier2_failed = True
                 except Exception as exc:
                     neural_fallback_reason = f"inference_error:{type(exc).__name__}"
                     restore = False
@@ -757,10 +850,17 @@ def process_video_pipeline(
                     )
                 )
             else:
-                audit_log.append(
-                    f"[VIDEO] Tier-2 Neural skipped ({neural_fallback_reason}); "
-                    "continued with Tier-1 classical video pipeline."
-                )
+                fallback_msg = neural_fallback_reason or "neural_unavailable"
+                if tier2_failed:
+                    audit_log.append(
+                        f"[VIDEO] Tier-2 neural workspace exceeded available RAM/VRAM; "
+                        f"completed using Tier-1 Classical video pipeline."
+                    )
+                else:
+                    audit_log.append(
+                        f"[VIDEO] Tier-2 Neural skipped ({fallback_msg}); "
+                        f"continued with Tier-1 Classical video pipeline."
+                    )
 
         audit_log.append(
             f"[VIDEO] Stabilized color balance via EMA (alpha={ema_alpha:.2f}, "

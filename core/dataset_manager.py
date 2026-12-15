@@ -145,15 +145,18 @@ class DatasetManager:
         self,
         scratch_dir: Optional[Union[str, Path]] = None,
         output_dir: Optional[Union[str, Path]] = None,
+        versions_dir: Optional[Union[str, Path]] = None,
     ):
         # Resolve filesystem roots relative to project root
         repo_root = Path(__file__).resolve().parent.parent
         self.scratch_dir = Path(scratch_dir) if scratch_dir else (repo_root / "tmp" / "scratch")
         self.output_dir = Path(output_dir) if output_dir else (repo_root / "output")
+        self.versions_dir = Path(versions_dir) if versions_dir else (repo_root / "storage" / "versions")
 
         # Guarantee physical existence of local directories
         self.scratch_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.versions_dir.mkdir(parents=True, exist_ok=True)
 
         # Tier 1 In-Memory Storage
         self._versions: Dict[str, pd.DataFrame] = {}
@@ -198,10 +201,12 @@ class DatasetManager:
         description: str = "",
         set_active: bool = True,
         metadata: Optional[Dict[str, Any]] = None,
+        persist_snapshot: bool = True,
     ) -> DatasetVersionInfo:
         """
         Registers a new dataset state into in-memory version storage.
         Strictly clones the DataFrame (deep copy) to preserve immutable states.
+        Optionally persists an immutable Parquet snapshot to disk under storage/versions/.
         """
         if df is None:
             raise ValueError("Cannot register None as a dataset version.")
@@ -228,10 +233,43 @@ class DatasetManager:
         self._versions[version_id] = df_copy
         self._version_meta[version_id] = info
 
+        # Persist immutable snapshot to disk (Parquet/Feather) for large dataset support
+        if persist_snapshot and len(df_copy) > 0:
+            self._persist_version_snapshot(version_id, df_copy)
+
         if set_active or self._active_version_id is None:
             self._active_version_id = version_id
 
         return info
+
+    def _persist_version_snapshot(self, version_id: str, df: pd.DataFrame) -> Path:
+        """
+        Persists an immutable Parquet snapshot of the version to disk.
+        Uses Feather format for fast I/O with zero-copy reads when possible.
+        """
+        snapshot_path = self.versions_dir / f"{version_id}.feather"
+        # Write with compression for storage efficiency
+        df.to_feather(snapshot_path, compression="lz4")
+        return snapshot_path
+
+    def _load_version_snapshot(self, version_id: str) -> Optional[pd.DataFrame]:
+        """
+        Loads a version snapshot from disk if it exists.
+        Returns None if snapshot not found or corrupted.
+        """
+        snapshot_path = self.versions_dir / f"{version_id}.feather"
+        if not snapshot_path.is_file():
+            # Try Parquet as fallback
+            snapshot_path = self.versions_dir / f"{version_id}.parquet"
+            if not snapshot_path.is_file():
+                return None
+
+        try:
+            if snapshot_path.suffix == ".feather":
+                return pd.read_feather(snapshot_path)
+            return pd.read_parquet(snapshot_path, engine="pyarrow")
+        except Exception:
+            return None
 
     def create_version(
         self,
@@ -268,10 +306,30 @@ class DatasetManager:
     def get_version(self, version_id: str) -> pd.DataFrame:
         """
         Retrieves a deep copy of a registered version DataFrame.
+        Loads from disk snapshot if not in memory.
         """
-        if version_id not in self._versions:
-            raise KeyError(f"Dataset version '{version_id}' not found in in-memory storage.")
-        return self._versions[version_id].copy(deep=True)
+        if version_id in self._versions:
+            return self._versions[version_id].copy(deep=True)
+
+        # Try loading from disk snapshot
+        df = self._load_version_snapshot(version_id)
+        if df is not None:
+            # Register in memory for future access
+            mem_bytes = int(df.memory_usage(deep=True).sum()) if len(df) > 0 else 0
+            info = DatasetVersionInfo(
+                version_id=version_id,
+                timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                row_count=int(len(df)),
+                column_count=int(len(df.columns)),
+                memory_bytes=mem_bytes,
+                description="Loaded from disk snapshot",
+                metadata={"loaded_from_disk": True},
+            )
+            self._versions[version_id] = df
+            self._version_meta[version_id] = info
+            return df.copy(deep=True)
+
+        raise KeyError(f"Dataset version '{version_id}' not found in memory or disk snapshots.")
 
     def rollback_to(self, version_id: str) -> pd.DataFrame:
         """
@@ -301,25 +359,54 @@ class DatasetManager:
         """Returns metadata descriptors for all registered versions."""
         return list(self._version_meta.values())
 
+    def list_persisted_snapshots(self) -> List[str]:
+        """Returns list of version IDs that have persisted snapshots on disk."""
+        snapshots = []
+        for ext in (".feather", ".parquet"):
+            for file_path in self.versions_dir.glob(f"*{ext}"):
+                version_id = file_path.stem
+                if version_id not in snapshots:
+                    snapshots.append(version_id)
+        return sorted(snapshots)
+
     def has_version(self, version_id: str) -> bool:
         """Checks if a version exists in memory."""
         return version_id in self._versions
 
-    def delete_version(self, version_id: str) -> bool:
-        """Removes a specific version from in-memory cache."""
+    def delete_version(self, version_id: str, delete_snapshot: bool = True) -> bool:
+        """Removes a specific version from in-memory cache and optionally from disk."""
+        deleted = False
         if version_id in self._versions:
             del self._versions[version_id]
             del self._version_meta[version_id]
             if self._active_version_id == version_id:
                 self._active_version_id = next(iter(self._versions.keys()), None)
-            return True
-        return False
+            deleted = True
 
-    def clear_versions(self) -> None:
-        """Purges all in-memory versions."""
+        if delete_snapshot:
+            for ext in (".feather", ".parquet"):
+                snapshot_path = self.versions_dir / f"{version_id}{ext}"
+                if snapshot_path.is_file():
+                    try:
+                        snapshot_path.unlink()
+                    except OSError:
+                        pass
+
+        return deleted
+
+    def clear_versions(self, delete_snapshots: bool = False) -> None:
+        """Purges all in-memory versions. Optionally deletes disk snapshots."""
         self._versions.clear()
         self._version_meta.clear()
         self._active_version_id = None
+
+        if delete_snapshots:
+            for ext in (".feather", ".parquet"):
+                for file_path in self.versions_dir.glob(f"*{ext}"):
+                    try:
+                        file_path.unlink()
+                    except OSError:
+                        pass
 
     # -----------------------------------------------------------------------
     # Tier 2: Transient Local Scratch (Upload Streams & Plot Assets)
@@ -412,6 +499,11 @@ class DatasetManager:
         """Returns the absolute path to the persistent deliverables folder."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
         return self.output_dir
+
+    def get_versions_dir(self) -> Path:
+        """Returns the absolute path to the versioned snapshots folder."""
+        self.versions_dir.mkdir(parents=True, exist_ok=True)
+        return self.versions_dir
 
     @staticmethod
     def compute_file_sha256(file_path: Union[str, Path]) -> str:

@@ -242,9 +242,24 @@ def _create_onnx_session(
         options.arena_extend_strategy = ort.ArenaExtendStrategy.kSameAsRequested
     except Exception:
         pass
+    # CUDA provider options to cap arena growth and prevent BFCArena OOM
+    cuda_options = {
+        "arena_extend_strategy": "kSameAsRequested",
+        "gpu_mem_limit": 2_500_000_000,  # ~2.5 GB limit
+        "cudnn_conv_algo_search": "EXHAUSTIVE",
+        "do_copy_in_default_stream": True,
+    }
+    # Build provider_options paired with providers so lengths always match.
+    provider_options = [
+        cuda_options if provider == "CUDAExecutionProvider" else {}
+        for provider in providers
+    ]
     try:
         return ort.InferenceSession(
-            model_path, sess_options=options, providers=list(providers),
+            model_path,
+            sess_options=options,
+            providers=list(providers),
+            provider_options=provider_options,
         )
     except Exception:
         if not {"CUDAExecutionProvider", "CPUExecutionProvider"}.issubset(providers):
@@ -252,6 +267,7 @@ def _create_onnx_session(
         # Some ORT builds raise at CUDA initialization rather than falling back.
         return ort.InferenceSession(
             model_path, sess_options=options, providers=["CPUExecutionProvider"],
+            provider_options=[{}],
         )
 
 

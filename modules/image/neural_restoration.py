@@ -341,14 +341,28 @@ def _opencv_fallback(
         threshold=2.0,
     )
     if scale_factor > 1:
-        restored = cv2.resize(
-            restored,
-            (
-                restored.shape[1] * scale_factor,
-                restored.shape[0] * scale_factor,
-            ),
-            interpolation=cv2.INTER_LANCZOS4,
-        )
+        # Cap fallback output dimensions to ~24 MB (out_h * out_w * 3 <= 24_000_000)
+        # to prevent cv2.resize OOM on high-res inputs.
+        max_pixels = 24_000_000 // 3  # ~8 million pixels max
+        h, w = restored.shape[:2]
+        target_h, target_w = h * scale_factor, w * scale_factor
+        if target_h * target_w > max_pixels:
+            # Downscale the effective scale factor to stay within budget
+            effective_scale = max(1, int(np.sqrt(max_pixels / (h * w))))
+            target_h, target_w = h * effective_scale, w * effective_scale
+        else:
+            effective_scale = scale_factor
+        try:
+            restored = cv2.resize(
+                restored,
+                (target_w, target_h),
+                interpolation=cv2.INTER_LANCZOS4,
+            )
+        except (cv2.error, MemoryError):
+            # If resize still fails, return 1x denoised/sharpened copy
+            restored = image_bgr.copy()
+            restored = apply_bilateral_denoise(restored, d=5, sigma_color=30.0, sigma_space=30.0)
+            restored = apply_conservative_unsharp_mask(restored, amount=0.25, radius=1.0, threshold=3.0)
     return restored
 
 
@@ -461,14 +475,33 @@ def _restore_with_session(
 
     input_height = model_input.shape[2]
     input_width = model_input.shape[3]
-    tiled = isinstance(input_height, int) and isinstance(input_width, int)
+    # Dynamic shapes use -1 or 0 as placeholders; only treat as tiled if fixed positive dims
+    model_tiled = (
+        isinstance(input_height, int) and isinstance(input_width, int)
+        and input_height > 0 and input_width > 0
+    )
 
-    if tiled:
-        overlap = int(MODEL_REGISTRY[model_name].get("tile_overlap", 0))
-        if overlap < 0 or overlap * 2 >= min(input_height, input_width):
-            raise ValueError("invalid_tile_overlap")
-        padded_height = max(original_height, input_height)
-        padded_width = max(original_width, input_width)
+    # Enforce mandatory tiling for large images (max dimension > 512) to prevent
+    # SwinIR/Real-ESRGAN attention layers from allocating multi-GB intermediate tensors.
+    force_tiling = max(original_height, original_width) > 512
+    tile_size = 384
+    overlap = 32
+
+    if model_tiled or force_tiling:
+        if model_tiled:
+            tile_h = input_height
+            tile_w = input_width
+            overlap = int(MODEL_REGISTRY[model_name].get("tile_overlap", 0))
+            if overlap < 0 or overlap * 2 >= min(tile_h, tile_w):
+                raise ValueError("invalid_tile_overlap")
+        else:
+            # Forced tiling: use fixed tile size with Hann blending
+            tile_h = tile_size
+            tile_w = tile_size
+            overlap = 32
+
+        padded_height = max(original_height, tile_h)
+        padded_width = max(original_width, tile_w)
         pad_height = padded_height - original_height
         pad_width = padded_width - original_width
         border_mode = (
@@ -480,8 +513,8 @@ def _restore_with_session(
             rgb, 0, pad_height, 0, pad_width, border_mode
         )
         del rgb
-        stride_height = input_height - (2 * overlap)
-        stride_width = input_width - (2 * overlap)
+        stride_height = tile_h - (2 * overlap)
+        stride_width = tile_w - (2 * overlap)
 
         def tile_positions(length: int, tile_size: int, stride: int) -> list[int]:
             if length <= tile_size:
@@ -492,13 +525,21 @@ def _restore_with_session(
                 positions.append(final_position)
             return positions
 
-        y_positions = tile_positions(padded_rgb.shape[0], input_height, stride_height)
-        x_positions = tile_positions(padded_rgb.shape[1], input_width, stride_width)
+        y_positions = tile_positions(padded_rgb.shape[0], tile_h, stride_height)
+        x_positions = tile_positions(padded_rgb.shape[1], tile_w, stride_width)
         if len(y_positions) * len(x_positions) > 1_024:
             raise ValueError("model_tile_limit")
-        first_output = run_tile(padded_rgb[:input_height, :input_width])
-        graph_scale_y = first_output.shape[0] / input_height
-        graph_scale_x = first_output.shape[1] / input_width
+
+        # Run first tile to determine graph scale
+        first_output = run_tile(padded_rgb[:tile_h, :tile_w])
+        if model_tiled:
+            graph_scale_y = first_output.shape[0] / tile_h
+            graph_scale_x = first_output.shape[1] / tile_w
+        else:
+            # For forced tiling, assume 1x or 4x based on model native_scale
+            expected_scale = int(MODEL_REGISTRY[model_name].get("native_scale", 1))
+            graph_scale_y = graph_scale_x = float(expected_scale)
+
         if (
             not graph_scale_x.is_integer()
             or not graph_scale_y.is_integer()
@@ -522,8 +563,8 @@ def _restore_with_session(
         for row_index, y1 in enumerate(y_positions):
             for column_index, x1 in enumerate(x_positions):
                 tile = padded_rgb[
-                    y1:y1 + input_height,
-                    x1:x1 + input_width,
+                    y1:y1 + tile_h,
+                    x1:x1 + tile_w,
                 ]
                 tile_output = (
                     first_output
@@ -630,11 +671,9 @@ def _restore_with_session(
         "graph_scale": graph_scale,
         "native_scale": expected_native_scale,
         "post_resized": scale_factor != expected_native_scale,
-        "tiled": tiled,
-        "tile_overlap": (
-            int(MODEL_REGISTRY[model_name].get("tile_overlap", 0)) if tiled else 0
-        ),
-        "tile_blending": "hann_2d" if tiled else "none",
+        "tiled": model_tiled or force_tiling,
+        "tile_overlap": overlap,
+        "tile_blending": "hann_2d",
     }
 
 

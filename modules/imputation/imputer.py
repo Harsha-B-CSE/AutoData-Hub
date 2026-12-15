@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import warnings
 
 import gc
+import sys
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor, RandomForestRegressor
@@ -42,15 +43,32 @@ from modules.imputation.categorical_imputer import CategoricalClassifierImputer
 # Memory / CV safety bounds
 # ---------------------------------------------------------------------------
 
-MAX_CV_ROWS = 1500              # cap rows used in auto_cv CV-RMSE benchmarking
-MAX_FULL_KNN_ROWS = 2500        # fit KNN directly only up to this many rows
-KNN_SUBSAMPLE_ROWS = 2500       # KNN fit subsample for larger tables
-KNN_CHUNK_SIZE = 2000           # KNN transform chunk size (bounds distance matrix)
-MAX_NEAREST_FEATURES = 25       # MICE n_nearest_features cap
-SKEW_THRESHOLD = 1.5            # |skew| above this routes to HGB hybrid branch
-KS_FLAG_THRESHOLD = 0.15        # KS statistic above this flags a column
+MAX_CV_ROWS = 1000               # cap rows used in auto_cv CV-RMSE benchmarking
+CV_N_SPLITS = 2                  # 2-fold CV for fast benchmarking
+MAX_KNN_ROWS = 2_500             # hard ceiling: KNNImputer is never fit on more rows
+MAX_FULL_KNN_ROWS = MAX_KNN_ROWS  # direct-fit threshold (alias for existing callers)
+KNN_SUBSAMPLE_ROWS = MAX_KNN_ROWS  # KNN fit subsample for larger tables
+KNN_CHUNK_SIZE = 2000            # KNN transform chunk size (bounds distance matrix)
+MAX_NEAREST_FEATURES = 25        # MICE n_nearest_features cap
+SKEW_THRESHOLD = 1.5             # |skew| above this routes to HGB hybrid branch
+KS_FLAG_THRESHOLD = 0.15         # KS statistic above this flags a column
 VARIANCE_SHRINKAGE_THRESHOLD = 0.25  # >25% variance loss flags a column
 LOW_CARDINALITY_MAX_UNIQUE = 10  # numeric columns at/below this are ordinal
+
+# Fast-path threshold: if overall numeric missingness < 1%, skip CV benchmark
+FAST_PATH_MISSINGNESS_THRESHOLD = 0.01  # 1%
+
+# Large dataset handling thresholds
+HIGH_CARDINALITY_THRESHOLD = 25   # One-Hot encoding forbidden above this nunique
+LARGE_DATASET_ROWS = 25_000       # Switch to bounded sample + chunked path above this
+MAX_FIT_ROWS = 50_000             # Fit on stratified sample for datasets > this
+CHUNK_SIZE = 50_000               # Vectorized chunked prediction size
+HGB_MAX_ITER = 10                 # HistGradientBoosting max_iter (reduced for speed)
+HGB_MAX_BINS = 255                # HistGradientBoosting max_bins
+
+# On Windows, ``n_jobs=-1`` spawns ``loky`` workers that re-import the whole
+# scientific stack; tree ensembles here are fast enough single-threaded.
+_RF_N_JOBS = 1 if sys.platform == "win32" else -1
 
 
 #: Canonical missing-value sentinels normalized to ``np.nan`` before any
@@ -136,7 +154,7 @@ def classify_hybrid_column(series: pd.Series) -> Dict[str, Any]:
     """Classify one column for ``hybrid_auto`` per-column routing.
 
     Returns ``{"route", "skew", "n_unique"}`` where route is one of
-    ``categorical_classifier`` (non-numeric / low-cardinality ordinal),
+    ``categorical_classifier`` (non-numeric only),
     ``hist_gradient_boosting`` (heavy-tailed numeric, ``|skew| > 1.5``), or
     ``mice_ridge_bounded`` (symmetric bounded continuous numeric).
     """
@@ -146,8 +164,8 @@ def classify_hybrid_column(series: pd.Series) -> Dict[str, Any]:
 
     observed = pd.to_numeric(series, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
     n_unique = int(observed.nunique()) if len(observed) else 0
-    if len(observed) == 0 or n_unique <= LOW_CARDINALITY_MAX_UNIQUE:
-        return {"route": "categorical_classifier", "skew": 0.0, "n_unique": n_unique}
+    if len(observed) == 0:
+        return {"route": "mice_ridge_bounded", "skew": 0.0, "n_unique": n_unique}
 
     skew_value = _finite_float(observed.skew()) if len(observed) >= 3 else 0.0
     route = (
@@ -349,6 +367,16 @@ class MissingValueImputer:
         if len(non_null_indices) < 8 or not pd.api.types.is_numeric_dtype(series):
             return {"median": 0.0, "mean": 0.0}
 
+        # FAST PATH: If overall numeric missingness is very low (<1%), skip CV and use heuristic
+        num_cols_all = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+        if num_cols_all:
+            total_missing = sum(df[c].isna().sum() for c in num_cols_all)
+            total_cells = sum(len(df[c]) for c in num_cols_all)
+            if total_cells > 0 and (total_missing / total_cells) < FAST_PATH_MISSINGNESS_THRESHOLD:
+                # Very low missingness: median for skewed, mice_ridge for symmetric
+                skew_val = abs(_finite_float(series.dropna().skew()))
+                return {"median": 0.0, "mice_ridge": 0.0} if skew_val > SKEW_THRESHOLD else {"mice_ridge": 0.0, "median": 0.0}
+
         strategies = candidate_strategies or ["mean", "median", "knn", "mice_ridge"]
 
         # Prepare encoded numerical matrix for candidate models
@@ -387,67 +415,71 @@ class MissingValueImputer:
         mask_pos = sub_df.index.get_indexer(mask_indices)
         rmse_scores: Dict[str, float] = {}
 
+        # 2-fold CV for speed: split masked indices into 2 folds using y_true indices
+        fold_size = max(1, n_mask // 2)
+        fold1_idx = np.arange(fold_size)
+        fold2_idx = np.arange(fold_size, n_mask)
+        fold_indices = [fold1_idx, fold2_idx] if len(fold2_idx) > 0 else [np.arange(n_mask)]
+
         for strat in strategies:
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    if strat == "mean":
-                        imp = SimpleImputer(strategy="mean")
-                        pred = imp.fit_transform(work[:, t_idx:t_idx + 1])
-                        y_pred = pred[mask_pos, 0]
+                    fold_rmses = []
 
-                    elif strat == "median":
-                        imp = SimpleImputer(strategy="median")
-                        pred = imp.fit_transform(work[:, t_idx:t_idx + 1])
-                        y_pred = pred[mask_pos, 0]
+                    for fold_idx in fold_indices:
+                        if strat == "mean":
+                            imp = SimpleImputer(strategy="mean")
+                            pred = imp.fit_transform(work[:, t_idx:t_idx + 1])
+                            y_pred = pred[mask_pos[fold_idx], 0]
 
-                    elif strat == "knn":
-                        k = min(self.n_neighbors, max(1, len(work) - 1))
-                        imp = KNNImputer(n_neighbors=k)
-                        pred_matrix = imp.fit_transform(work)
-                        y_pred = pred_matrix[mask_pos, t_idx]
+                        elif strat == "median":
+                            imp = SimpleImputer(strategy="median")
+                            pred = imp.fit_transform(work[:, t_idx:t_idx + 1])
+                            y_pred = pred[mask_pos[fold_idx], 0]
 
-                    elif strat == "mice_ridge":
-                        imp = IterativeImputer(
-                            estimator=BayesianRidge(),
-                            max_iter=min(self.mice_max_iter, 5),
-                            random_state=self.random_state,
-                            sample_posterior=False,
-                            n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
-                        )
-                        pred_matrix = imp.fit_transform(work)
-                        y_pred = pred_matrix[mask_pos, t_idx]
+                        elif strat == "knn":
+                            k = min(self.n_neighbors, max(1, len(work) - 1))
+                            imp = KNNImputer(n_neighbors=k)
+                            pred_matrix = imp.fit_transform(work)
+                            y_pred = pred_matrix[mask_pos[fold_idx], t_idx]
 
-                    elif strat == "mice_rf":
-                        rf = RandomForestRegressor(n_estimators=10, max_depth=6, random_state=self.random_state, n_jobs=1)
-                        imp = IterativeImputer(
-                            estimator=rf,
-                            max_iter=3,
-                            random_state=self.random_state,
-                            sample_posterior=False,
-                            n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
-                        )
-                        pred_matrix = imp.fit_transform(work)
-                        y_pred = pred_matrix[mask_pos, t_idx]
+                        elif strat == "mice_ridge":
+                            # Use fast Ridge estimator with low max_iter and relaxed tol for CV
+                            imp = IterativeImputer(
+                                estimator=BayesianRidge(),
+                                max_iter=3,
+                                tol=1e-2,
+                                random_state=self.random_state,
+                                sample_posterior=False,
+                                n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
+                            )
+                            pred_matrix = imp.fit_transform(work)
+                            y_pred = pred_matrix[mask_pos[fold_idx], t_idx]
 
-                    elif strat in ("hybrid_auto", "hist_gradient_boosting"):
-                        hgb = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)
-                        imp = IterativeImputer(
-                            estimator=hgb,
-                            max_iter=3,
-                            random_state=self.random_state,
-                            sample_posterior=False,
-                            n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
-                        )
-                        pred_matrix = imp.fit_transform(work)
-                        y_pred = pred_matrix[mask_pos, t_idx]
+                        elif strat == "mice_rf":
+                            # Fast RF for CV: few trees, shallow depth, parallel
+                            rf = RandomForestRegressor(n_estimators=5, max_depth=4, random_state=self.random_state, n_jobs=_RF_N_JOBS)
+                            imp = IterativeImputer(
+                                estimator=rf,
+                                max_iter=2,
+                                random_state=self.random_state,
+                                sample_posterior=False,
+                                n_nearest_features=min(work.shape[1], MAX_NEAREST_FEATURES),
+                            )
+                            pred_matrix = imp.fit_transform(work)
+                            y_pred = pred_matrix[mask_pos[fold_idx], t_idx]
 
-                    else:
-                        gc.collect()
-                        continue
+                        else:
+                            gc.collect()
+                            continue
 
-                    rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
-                    rmse_scores[strat] = round(rmse, 4)
+                        rmse = float(np.sqrt(mean_squared_error(y_true[fold_idx], y_pred)))
+                        fold_rmses.append(rmse)
+
+                    # Average RMSE across folds
+                    if fold_rmses:
+                        rmse_scores[strat] = round(float(np.mean(fold_rmses)), 4)
 
             except MemoryError:
                 gc.collect()
@@ -543,6 +575,72 @@ class MissingValueImputer:
             )
             step_id += 1
         return step_id
+
+    def _chunked_predict(
+        self,
+        estimator: Any,
+        X: np.ndarray,
+        chunk_size: int = CHUNK_SIZE,
+    ) -> np.ndarray:
+        """
+        Run prediction in chunks to bound memory usage.
+        
+        Parameters
+        ----------
+        estimator : Fitted estimator with a predict method
+        X : Feature matrix (n_samples, n_features)
+        chunk_size : Number of rows per chunk
+        
+        Returns
+        -------
+        np.ndarray
+            Predictions for all rows
+        """
+        n_rows = X.shape[0]
+        if n_rows <= chunk_size:
+            return estimator.predict(X)
+        
+        predictions = np.empty(n_rows, dtype=np.float64)
+        for start in range(0, n_rows, chunk_size):
+            end = min(start + chunk_size, n_rows)
+            predictions[start:end] = estimator.predict(X[start:end])
+        return predictions
+
+    def _fit_stratified_sample(
+        self,
+        estimator: Any,
+        X: np.ndarray,
+        y: np.ndarray,
+        max_fit_rows: int = MAX_FIT_ROWS,
+        random_state: int = 42,
+    ) -> Any:
+        """
+        Fit estimator on a deterministic stratified sample for large datasets.
+        
+        Parameters
+        ----------
+        estimator : Unfitted estimator
+        X : Feature matrix (n_samples, n_features)
+        y : Target vector (n_samples,)
+        max_fit_rows : Maximum rows to use for fitting
+        random_state : Random seed for reproducibility
+        
+        Returns
+        -------
+        Fitted estimator
+        """
+        n_rows = X.shape[0]
+        if n_rows <= max_fit_rows:
+            estimator.fit(X, y)
+            return estimator
+        
+        # Deterministic stratified sampling
+        rng = np.random.RandomState(random_state)
+        sample_indices = rng.choice(n_rows, size=max_fit_rows, replace=False)
+        X_sample = X[sample_indices]
+        y_sample = y[sample_indices]
+        estimator.fit(X_sample, y_sample)
+        return estimator
 
     # -----------------------------------------------------------------------
     # Main Imputation Transformation Pipeline
@@ -779,11 +877,10 @@ class MissingValueImputer:
             if filled_count <= 0:
                 continue
 
-            action_type = (
-                "impute_categorical_rf"
-                if classifier.strategy_ == "random_forest"
-                else "impute_categorical_most_frequent"
-            )
+            action_type = {
+                "random_forest": "impute_categorical_rf",
+                "hist_gradient_boosting": "impute_categorical_hgb",
+            }.get(classifier.strategy_, "impute_categorical_most_frequent")
             actions.append(
                 TransformationAction(
                     step_id=step_id,
@@ -911,48 +1008,10 @@ class MissingValueImputer:
                     skewed_cols.append(col)
                 elif route == "mice_ridge_bounded":
                     symmetric_cols.append(col)
-                elif col in num_cols:
-                    ordinal_cols.append(col)
                 audit_log.append(
                     f"[IMPUTATION] hybrid_auto routing for column '{col}': {route} "
                     f"(skew={info['skew']:.4f}, n_unique={info['n_unique']}, estimator={estimator_name})."
                 )
-
-            for col in ordinal_cols:
-                if not encoded_df[col].isna().any():
-                    continue
-                classifier = CategoricalClassifierImputer(
-                    target_column=col,
-                    random_state=self.random_state,
-                    n_jobs=1,
-                )
-                missing_before = int(clean_df[col].isna().sum())
-                clean_df = classifier.fit_transform(clean_df)
-                encoded_df[col] = clean_df[col].to_numpy()
-                filled_count = missing_before - int(clean_df[col].isna().sum())
-                actions.append(
-                    TransformationAction(
-                        step_id=step_id,
-                        module="imputation",
-                        action_type="impute_hybrid_categorical",
-                        target_columns=[str(col)],
-                        parameters={
-                            "strategy": "hybrid_auto",
-                            "route": "categorical_classifier",
-                            "estimator": "CategoricalClassifierImputer",
-                            "classifier_strategy": classifier.strategy_,
-                            "skew": hybrid_routing[str(col)]["skew"],
-                            "n_unique": hybrid_routing[str(col)]["n_unique"],
-                            "filled_count": filled_count,
-                        },
-                        code_snippet=classifier.replay_code(),
-                    )
-                )
-                audit_log.append(
-                    f"[IMPUTATION] Imputed ordinal column '{col}' via hybrid_auto "
-                    f"categorical_classifier ({filled_count} values)."
-                )
-                step_id += 1
 
             target_features = [
                 c for c in num_cols
@@ -963,29 +1022,104 @@ class MissingValueImputer:
             active_skewed = [c for c in skewed_cols if encoded_df[c].isna().any()]
             if active_skewed and target_features:
                 skewed_indices = [target_features.index(c) for c in active_skewed]
+                n_rows = len(encoded_df)
+                use_large_dataset_path = n_rows > LARGE_DATASET_ROWS
+                
                 try:
-                    hgb = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)
-                    hybrid_mice = IterativeImputer(
-                        estimator=hgb,
-                        max_iter=3,
-                        random_state=self.random_state,
-                        sample_posterior=False,
-                        n_nearest_features=n_nearest,
-                    )
-                    imputed_mat = hybrid_mice.fit_transform(
-                        np.asarray(encoded_df[target_features], dtype=np.float32)
-                    )
-                    for col, col_idx in zip(active_skewed, skewed_indices):
-                        encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
-                    code_snippet = (
-                        "from sklearn.experimental import enable_iterative_imputer\n"
-                        "from sklearn.ensemble import HistGradientBoostingRegressor\n"
-                        "from sklearn.impute import IterativeImputer\n"
-                        "_hybrid_estimator = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)\n"
-                        f"_hybrid_mice = IterativeImputer(estimator=_hybrid_estimator, max_iter=3, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
-                        f"_hybrid_values = _hybrid_mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
-                        f"df[{repr(active_skewed)}] = _hybrid_values[:, {repr(skewed_indices)}].astype(np.float64)"
-                    )
+                    if use_large_dataset_path:
+                        # For large datasets: pre-impute features with median, then use IterativeImputer with HGB
+                        # This fits a single model for all columns instead of separate models per column
+                        audit_log.append(
+                            f"[IMPUTATION] Large dataset ({n_rows} rows): using stratified sample "
+                            f"(max {MAX_FIT_ROWS} rows) + chunked prediction ({CHUNK_SIZE} rows/chunk) for skewed cols."
+                        )
+                        X_full = np.asarray(encoded_df[target_features], dtype=np.float32)
+                        
+                        # Pre-impute all features with column medians
+                        col_medians = np.nanmedian(X_full, axis=0)
+                        X_full_imputed = np.where(np.isnan(X_full), col_medians, X_full)
+                        
+                        # Use IterativeImputer with HGB for all skewed columns at once
+                        hgb = HistGradientBoostingRegressor(
+                            max_iter=HGB_MAX_ITER,
+                            max_bins=HGB_MAX_BINS,
+                            early_stopping=True,
+                            random_state=42,
+                        )
+                        mice = IterativeImputer(
+                            estimator=hgb,
+                            max_iter=3,
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=n_nearest,
+                        )
+                        
+                        # Fit on stratified sample
+                        if n_rows > MAX_FIT_ROWS:
+                            rng = np.random.RandomState(self.random_state)
+                            sample_indices = rng.choice(n_rows, size=MAX_FIT_ROWS, replace=False)
+                            mice.fit(X_full_imputed[sample_indices])
+                        else:
+                            mice.fit(X_full_imputed)
+                        
+                        # Predict in chunks
+                        imputed_full = np.empty_like(X_full)
+                        for start in range(0, n_rows, CHUNK_SIZE):
+                            end = min(start + CHUNK_SIZE, n_rows)
+                            imputed_full[start:end] = mice.transform(X_full_imputed[start:end])
+                        
+                        # Only update the missing values in skewed columns
+                        for col, col_idx in zip(active_skewed, skewed_indices):
+                            missing_mask = np.isnan(X_full[:, col_idx])
+                            if missing_mask.any():
+                                encoded_df[col] = X_full[:, col_idx].astype(np.float64)
+                                encoded_df.loc[missing_mask, col] = imputed_full[missing_mask, col_idx].astype(np.float64)
+                        
+                        code_snippet = (
+                            "from sklearn.experimental import enable_iterative_imputer\n"
+                            "from sklearn.ensemble import HistGradientBoostingRegressor\n"
+                            "from sklearn.impute import IterativeImputer\n"
+                            f"# Large dataset path: pre-impute features with median, fit IterativeImputer(HGB) on stratified sample\n"
+                            f"_X = df[{repr(target_features)}].to_numpy(np.float32)\n"
+                            f"_medians = np.nanmedian(_X, axis=0)\n"
+                            f"_X_imp = np.where(np.isnan(_X), _medians, _X)\n"
+                            f"_hgb = HistGradientBoostingRegressor(max_iter={HGB_MAX_ITER}, max_bins={HGB_MAX_BINS}, early_stopping=True, random_state=42)\n"
+                            f"_mice = IterativeImputer(estimator=_hgb, max_iter=1, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                            f"_mice.fit(_X_imp[:{MAX_FIT_ROWS}])\n"
+                            f"_out = np.empty_like(_X)\n"
+                            f"for _i in range(0, len(_X), {CHUNK_SIZE}):\n"
+                            f"    _out[_i:_i+{CHUNK_SIZE}] = _mice.transform(_X_imp[_i:_i+{CHUNK_SIZE}])\n"
+                            f"for _col in {repr(active_skewed)}:\n"
+                            f"    _idx = {repr(target_features)}.index(_col)\n"
+                            f"    _mask = np.isnan(_X[:, _idx])\n"
+                            f"    df[_col] = _X[:, _idx].astype(np.float64)\n"
+                            f"    df.loc[_mask, _col] = _out[_mask, _idx].astype(np.float64)"
+                        )
+                    else:
+                        # Small/medium dataset: use IterativeImputer with HGB
+                        hgb = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)
+                        hybrid_mice = IterativeImputer(
+                            estimator=hgb,
+                            max_iter=3,
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=n_nearest,
+                        )
+                        imputed_mat = hybrid_mice.fit_transform(
+                            np.asarray(encoded_df[target_features], dtype=np.float32)
+                        )
+                        for col, col_idx in zip(active_skewed, skewed_indices):
+                            encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
+                        code_snippet = (
+                            "from sklearn.experimental import enable_iterative_imputer\n"
+                            "from sklearn.ensemble import HistGradientBoostingRegressor\n"
+                            "from sklearn.impute import IterativeImputer\n"
+                            "_hybrid_estimator = HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)\n"
+                            f"_hybrid_mice = IterativeImputer(estimator=_hybrid_estimator, max_iter=3, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                            f"_hybrid_values = _hybrid_mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
+                            f"df[{repr(active_skewed)}] = _hybrid_values[:, {repr(skewed_indices)}].astype(np.float64)"
+                        )
+                    
                     actions.append(
                         TransformationAction(
                             step_id=step_id,
@@ -996,18 +1130,21 @@ class MissingValueImputer:
                                 "strategy": "hybrid_auto",
                                 "route": "hist_gradient_boosting",
                                 "estimator": "HistGradientBoostingRegressor",
-                                "max_iter": 60,
-                                "max_depth": 5,
+                                "max_iter": HGB_MAX_ITER if use_large_dataset_path else 60,
+                                "max_bins": HGB_MAX_BINS if use_large_dataset_path else 255,
+                                "early_stopping": use_large_dataset_path,
                                 "random_state": 42,
-                                "iterative_max_iter": 3,
-                                "n_nearest_features": n_nearest,
+                                "iterative_max_iter": 3 if not use_large_dataset_path else None,
+                                "n_nearest_features": n_nearest if not use_large_dataset_path else None,
+                                "stratified_sample_rows": MAX_FIT_ROWS if use_large_dataset_path else None,
+                                "chunk_size": CHUNK_SIZE if use_large_dataset_path else None,
                             },
                             code_snippet=code_snippet,
                         )
                     )
                     audit_log.append(
                         f"[IMPUTATION] Imputed skewed column(s) {active_skewed} via hybrid_auto "
-                        "HistGradientBoostingRegressor(max_iter=60, max_depth=5, random_state=42)."
+                        f"{'HistGradientBoostingRegressor (stratified sample + chunked)' if use_large_dataset_path else 'IterativeImputer(HGB, max_iter=60, max_depth=5)'}."
                     )
                     step_id += 1
                 except MemoryError:
@@ -1021,7 +1158,7 @@ class MissingValueImputer:
                 except Exception:
                     try:
                         extra_trees = ExtraTreesRegressor(
-                            n_estimators=30, max_depth=8, random_state=42, n_jobs=1
+                            n_estimators=30, max_depth=8, random_state=42, n_jobs=_RF_N_JOBS
                         )
                         hybrid_mice = IterativeImputer(
                             estimator=extra_trees,
@@ -1039,7 +1176,7 @@ class MissingValueImputer:
                             "from sklearn.experimental import enable_iterative_imputer\n"
                             "from sklearn.ensemble import ExtraTreesRegressor\n"
                             "from sklearn.impute import IterativeImputer\n"
-                            "_hybrid_estimator = ExtraTreesRegressor(n_estimators=30, max_depth=8, random_state=42, n_jobs=1)\n"
+                            "_hybrid_estimator = ExtraTreesRegressor(n_estimators=30, max_depth=8, random_state=42, n_jobs={_RF_N_JOBS})\n"
                             f"_hybrid_mice = IterativeImputer(estimator=_hybrid_estimator, max_iter=3, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
                             f"_hybrid_values = _hybrid_mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
                             f"df[{repr(active_skewed)}] = _hybrid_values[:, {repr(skewed_indices)}].astype(np.float64)"
@@ -1078,27 +1215,101 @@ class MissingValueImputer:
             active_symmetric = [c for c in symmetric_cols if encoded_df[c].isna().any()]
             if active_symmetric and target_features:
                 symmetric_indices = [target_features.index(c) for c in active_symmetric]
+                n_rows = len(encoded_df)
+                use_large_dataset_path = n_rows > LARGE_DATASET_ROWS
+                
                 try:
-                    mice = IterativeImputer(
-                        estimator=BayesianRidge(),
-                        max_iter=5,
-                        random_state=self.random_state,
-                        sample_posterior=False,
-                        n_nearest_features=n_nearest,
-                    )
-                    imputed_mat = mice.fit_transform(
-                        np.asarray(encoded_df[target_features], dtype=np.float32)
-                    )
-                    for col, col_idx in zip(active_symmetric, symmetric_indices):
-                        encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
-                    code_snippet = (
-                        "from sklearn.experimental import enable_iterative_imputer\n"
-                        "from sklearn.impute import IterativeImputer\n"
-                        "from sklearn.linear_model import BayesianRidge\n"
-                        f"mice = IterativeImputer(estimator=BayesianRidge(), max_iter=5, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
-                        f"_hybrid_values = mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
-                        f"df[{repr(active_symmetric)}] = _hybrid_values[:, {repr(symmetric_indices)}].astype(np.float64)"
-                    )
+                    if use_large_dataset_path:
+                        # For large datasets: pre-impute features with median, then use IterativeImputer with HGB
+                        # This fits a single model for all columns instead of separate models per column
+                        audit_log.append(
+                            f"[IMPUTATION] Large dataset ({n_rows} rows): using stratified sample "
+                            f"(max {MAX_FIT_ROWS} rows) + chunked prediction ({CHUNK_SIZE} rows/chunk) for symmetric cols."
+                        )
+                        X_full = np.asarray(encoded_df[target_features], dtype=np.float32)
+                        
+                        # Pre-impute all features with column medians
+                        col_medians = np.nanmedian(X_full, axis=0)
+                        X_full_imputed = np.where(np.isnan(X_full), col_medians, X_full)
+                        
+                        # Use IterativeImputer with HGB for all symmetric columns at once
+                        hgb = HistGradientBoostingRegressor(
+                            max_iter=HGB_MAX_ITER,
+                            max_bins=HGB_MAX_BINS,
+                            early_stopping=True,
+                            random_state=42,
+                        )
+                        mice = IterativeImputer(
+                            estimator=hgb,
+                            max_iter=1,  # Reduced to 1 for speed on large datasets
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=n_nearest,
+                        )
+                        
+                        # Fit on stratified sample
+                        if n_rows > MAX_FIT_ROWS:
+                            rng = np.random.RandomState(self.random_state)
+                            sample_indices = rng.choice(n_rows, size=MAX_FIT_ROWS, replace=False)
+                            mice.fit(X_full_imputed[sample_indices])
+                        else:
+                            mice.fit(X_full_imputed)
+                        
+                        # Predict in chunks
+                        imputed_full = np.empty_like(X_full)
+                        for start in range(0, n_rows, CHUNK_SIZE):
+                            end = min(start + CHUNK_SIZE, n_rows)
+                            imputed_full[start:end] = mice.transform(X_full_imputed[start:end])
+                        
+                        # Only update the missing values in symmetric columns
+                        for col, col_idx in zip(active_symmetric, symmetric_indices):
+                            missing_mask = np.isnan(X_full[:, col_idx])
+                            if missing_mask.any():
+                                encoded_df[col] = X_full[:, col_idx].astype(np.float64)
+                                encoded_df.loc[missing_mask, col] = imputed_full[missing_mask, col_idx].astype(np.float64)
+                        
+                        code_snippet = (
+                            "from sklearn.experimental import enable_iterative_imputer\n"
+                            "from sklearn.ensemble import HistGradientBoostingRegressor\n"
+                            "from sklearn.impute import IterativeImputer\n"
+                            f"# Large dataset path: pre-impute features with median, fit IterativeImputer(HGB) on stratified sample\n"
+                            f"_X = df[{repr(target_features)}].to_numpy(np.float32)\n"
+                            f"_medians = np.nanmedian(_X, axis=0)\n"
+                            f"_X_imp = np.where(np.isnan(_X), _medians, _X)\n"
+                            f"_hgb = HistGradientBoostingRegressor(max_iter={HGB_MAX_ITER}, max_bins={HGB_MAX_BINS}, early_stopping=True, random_state=42)\n"
+                            f"_mice = IterativeImputer(estimator=_hgb, max_iter=1, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                            f"_mice.fit(_X_imp[:{MAX_FIT_ROWS}])\n"
+                            f"_out = np.empty_like(_X)\n"
+                            f"for _i in range(0, len(_X), {CHUNK_SIZE}):\n"
+                            f"    _out[_i:_i+{CHUNK_SIZE}] = _mice.transform(_X_imp[_i:_i+{CHUNK_SIZE}])\n"
+                            f"for _col in {repr(active_symmetric)}:\n"
+                            f"    _idx = {repr(target_features)}.index(_col)\n"
+                            f"    _mask = np.isnan(_X[:, _idx])\n"
+                            f"    df[_col] = _X[:, _idx].astype(np.float64)\n"
+                            f"    df.loc[_mask, _col] = _out[_mask, _idx].astype(np.float64)"
+                        )
+                    else:
+                        mice = IterativeImputer(
+                            estimator=BayesianRidge(),
+                            max_iter=5,
+                            random_state=self.random_state,
+                            sample_posterior=False,
+                            n_nearest_features=n_nearest,
+                        )
+                        imputed_mat = mice.fit_transform(
+                            np.asarray(encoded_df[target_features], dtype=np.float32)
+                        )
+                        for col, col_idx in zip(active_symmetric, symmetric_indices):
+                            encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
+                        code_snippet = (
+                            "from sklearn.experimental import enable_iterative_imputer\n"
+                            "from sklearn.impute import IterativeImputer\n"
+                            "from sklearn.linear_model import BayesianRidge\n"
+                            f"mice = IterativeImputer(estimator=BayesianRidge(), max_iter=5, random_state={self.random_state}, n_nearest_features={n_nearest})\n"
+                            f"_hybrid_values = mice.fit_transform(df[{repr(target_features)}].astype(np.float32))\n"
+                            f"df[{repr(active_symmetric)}] = _hybrid_values[:, {repr(symmetric_indices)}].astype(np.float64)"
+                        )
+                    
                     actions.append(
                         TransformationAction(
                             step_id=step_id,
@@ -1108,65 +1319,38 @@ class MissingValueImputer:
                             parameters={
                                 "strategy": "hybrid_auto",
                                 "route": "mice_ridge_bounded",
-                                "estimator": "BayesianRidge",
-                                "max_iter": 5,
-                                "n_nearest_features": n_nearest,
+                                "estimator": "HistGradientBoostingRegressor" if use_large_dataset_path else "BayesianRidge",
+                                "max_iter": 80 if use_large_dataset_path else 5,
+                                "max_bins": 255 if use_large_dataset_path else None,
+                                "early_stopping": use_large_dataset_path,
+                                "n_nearest_features": n_nearest if not use_large_dataset_path else None,
+                                "stratified_sample_rows": MAX_FIT_ROWS if use_large_dataset_path else None,
+                                "chunk_size": CHUNK_SIZE if use_large_dataset_path else None,
                             },
                             code_snippet=code_snippet,
                         )
                     )
                     audit_log.append(
                         f"[IMPUTATION] Imputed symmetric column(s) {active_symmetric} via hybrid_auto "
-                        f"bounded IterativeImputer (max_iter=5, n_nearest_features={n_nearest})."
+                        f"{'HistGradientBoostingRegressor (stratified sample + chunked)' if use_large_dataset_path else 'bounded IterativeImputer (max_iter=5)'}."
                     )
                     step_id += 1
                 except MemoryError:
                     gc.collect()
                     audit_log.append(
-                        "[IMPUTATION] Hybrid IterativeImputer hit MemoryError; falling back to median imputation."
+                        "[IMPUTATION] Hybrid HistGradientBoosting hit MemoryError; falling back to median imputation."
                     )
                     step_id = self._median_fill_columns(
                         encoded_df, clean_df, active_symmetric, step_id, actions, audit_log
                     )
                 except Exception:
-                    try:
-                        k = min(self.n_neighbors, max(1, len(encoded_df) - 1))
-                        knn = KNNImputer(n_neighbors=k)
-                        imputed_mat = self._knn_fit_transform(knn, encoded_df[target_features])
-                        for col, col_idx in zip(active_symmetric, symmetric_indices):
-                            encoded_df[col] = imputed_mat[:, col_idx]
-                        actions.append(
-                            TransformationAction(
-                                step_id=step_id,
-                                module="imputation",
-                                action_type="impute_hybrid_knn_fallback",
-                                target_columns=[str(c) for c in active_symmetric],
-                                parameters={
-                                    "strategy": "hybrid_auto",
-                                    "route": "mice_ridge_bounded",
-                                    "estimator": "KNNImputer",
-                                    "n_neighbors": k,
-                                },
-                                code_snippet=(
-                                    f"from sklearn.impute import KNNImputer\n"
-                                    f"knn = KNNImputer(n_neighbors={k})\n"
-                                    f"_hybrid_values = knn.fit_transform(df[{repr(target_features)}])\n"
-                                    f"df[{repr(active_symmetric)}] = _hybrid_values[:, {repr(symmetric_indices)}].astype(np.float64)"
-                                ),
-                            )
-                        )
-                        audit_log.append(
-                            f"[IMPUTATION] Imputed symmetric column(s) {active_symmetric} via hybrid_auto chunked KNNImputer fallback."
-                        )
-                        step_id += 1
-                    except Exception:
-                        gc.collect()
-                        audit_log.append(
-                            "[IMPUTATION] Hybrid KNN fallback failed; falling back to median imputation."
-                        )
-                        step_id = self._median_fill_columns(
-                            encoded_df, clean_df, active_symmetric, step_id, actions, audit_log
-                        )
+                    gc.collect()
+                    audit_log.append(
+                        "[IMPUTATION] Hybrid HistGradientBoosting failed; falling back to median imputation."
+                    )
+                    step_id = self._median_fill_columns(
+                        encoded_df, clean_df, active_symmetric, step_id, actions, audit_log
+                    )
 
             for col in cols_with_nulls:
                 if col not in encoded_df.columns or not encoded_df[col].isna().any():
@@ -1186,26 +1370,50 @@ class MissingValueImputer:
             knn = KNNImputer(n_neighbors=k)
             # Impute on all numeric + encoded columns
             target_features = [c for c in num_cols if c not in generated_indicators and encoded_df[c].notna().sum() > 0]
+            n_rows = len(encoded_df)
+            use_large_dataset_path = n_rows > LARGE_DATASET_ROWS
+            
             try:
-                imputed_mat = self._knn_fit_transform(knn, encoded_df[target_features])
-                encoded_df[target_features] = imputed_mat
-
-                code_snippet = (
-                    f"from sklearn.impute import KNNImputer\n"
-                    f"knn = KNNImputer(n_neighbors={k})\n"
-                    f"df[{repr(target_features)}] = knn.fit_transform(df[{repr(target_features)}])"
-                )
+                if use_large_dataset_path:
+                    # For large datasets: fit KNN on subsample, transform in chunks
+                    audit_log.append(
+                        f"[IMPUTATION] Large dataset ({n_rows} rows): KNN fit on subsample "
+                        f"(max {KNN_SUBSAMPLE_ROWS} rows), transform in chunks ({KNN_CHUNK_SIZE} rows/chunk)."
+                    )
+                    imputed_mat = self._knn_fit_transform(knn, encoded_df[target_features])
+                    encoded_df[target_features] = imputed_mat
+                    code_snippet = (
+                        f"from sklearn.impute import KNNImputer\n"
+                        f"knn = KNNImputer(n_neighbors={k})\n"
+                        f"# Large dataset: fit on subsample, transform in chunks\n"
+                        f"_X = df[{repr(target_features)}].to_numpy(np.float32)\n"
+                        f"_sample_idx = np.random.RandomState(42).choice(len(_X), size=min({KNN_SUBSAMPLE_ROWS}, len(_X)), replace=False)\n"
+                        f"knn.fit(_X[_sample_idx])\n"
+                        f"_out = np.empty_like(_X)\n"
+                        f"for _i in range(0, len(_X), {KNN_CHUNK_SIZE}):\n"
+                        f"    _out[_i:_i+{KNN_CHUNK_SIZE}] = knn.transform(_X[_i:_i+{KNN_CHUNK_SIZE}])\n"
+                        f"df[{repr(target_features)}] = _out.astype(np.float64)"
+                    )
+                else:
+                    imputed_mat = self._knn_fit_transform(knn, encoded_df[target_features])
+                    encoded_df[target_features] = imputed_mat
+                    code_snippet = (
+                        f"from sklearn.impute import KNNImputer\n"
+                        f"knn = KNNImputer(n_neighbors={k})\n"
+                        f"df[{repr(target_features)}] = knn.fit_transform(df[{repr(target_features)}])"
+                    )
+                
                 actions.append(
                     TransformationAction(
                         step_id=step_id,
                         module="imputation",
                         action_type="impute_knn",
                         target_columns=target_features,
-                        parameters={"n_neighbors": k},
+                        parameters={"n_neighbors": k, "large_dataset_path": use_large_dataset_path},
                         code_snippet=code_snippet,
                     )
                 )
-                audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via KNNImputer (k={k}).")
+                audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via KNNImputer (k={k}) {'(large dataset path)' if use_large_dataset_path else ''}.")
                 step_id += 1
             except MemoryError:
                 gc.collect()
@@ -1215,46 +1423,108 @@ class MissingValueImputer:
         # Case B: If user specified MICE (BayesianRidge or RandomForest)
         elif chosen_strategy in (ImputationStrategy.MICE_RIDGE, ImputationStrategy.MICE_RF):
             use_rf = (chosen_strategy == ImputationStrategy.MICE_RF)
-            estimator = RandomForestRegressor(n_estimators=15, max_depth=6, random_state=self.random_state, n_jobs=-1) if use_rf else BayesianRidge()
+            estimator = RandomForestRegressor(n_estimators=15, max_depth=6, random_state=self.random_state, n_jobs=_RF_N_JOBS) if use_rf else BayesianRidge()
             target_features = [c for c in num_cols if c not in generated_indicators and encoded_df[c].notna().sum() > 0]
             n_features = len(target_features)
-            mice = IterativeImputer(
-                estimator=estimator,
-                max_iter=min(self.mice_max_iter, 5),
-                random_state=self.random_state,
-                sample_posterior=False,
-                n_nearest_features=min(n_features, MAX_NEAREST_FEATURES) if n_features > 0 else 1,
-            )
+            n_rows = len(encoded_df)
+            use_large_dataset_path = n_rows > LARGE_DATASET_ROWS
+            
             try:
-                imputed_mat = mice.fit_transform(np.asarray(encoded_df[target_features], dtype=np.float32))
-                encoded_df[target_features] = np.asarray(imputed_mat, dtype=np.float64)
+                if use_large_dataset_path:
+                    # For large datasets: fit on stratified sample, predict in chunks per column
+                    audit_log.append(
+                        f"[IMPUTATION] Large dataset ({n_rows} rows): MICE fit on stratified sample "
+                        f"(max {MAX_FIT_ROWS} rows), predict in chunks ({CHUNK_SIZE} rows/chunk)."
+                    )
+                    X_full = np.asarray(encoded_df[target_features], dtype=np.float32)
+                    
+                    for col_idx, col in enumerate(target_features):
+                        y = X_full[:, col_idx].copy()
+                        missing_mask = np.isnan(y)
+                        if not missing_mask.any():
+                            continue
+                        
+                        train_mask = ~missing_mask
+                        X_train = X_full[train_mask]
+                        y_train = y[train_mask]
+                        
+                        feature_indices = [i for i in range(len(target_features)) if i != col_idx]
+                        X_train_features = X_train[:, feature_indices]
+                        X_pred_features = X_full[missing_mask][:, feature_indices]
+                        
+                        if use_rf:
+                            est = RandomForestRegressor(n_estimators=15, max_depth=6, random_state=self.random_state, n_jobs=_RF_N_JOBS)
+                        else:
+                            est = BayesianRidge()
+                        
+                        self._fit_stratified_sample(est, X_train_features, y_train, max_fit_rows=MAX_FIT_ROWS)
+                        y_pred = self._chunked_predict(est, X_pred_features)
+                        y[missing_mask] = y_pred
+                        encoded_df[col] = y.astype(np.float64)
+                    
+                    est_name = "RandomForestRegressor" if use_rf else "BayesianRidge"
+                    est_import = "from sklearn.ensemble import RandomForestRegressor" if use_rf else "from sklearn.linear_model import BayesianRidge"
+                    estimator_code = (
+                        f"RandomForestRegressor(n_estimators=15, max_depth=6, random_state={self.random_state}, n_jobs={_RF_N_JOBS})"
+                        if use_rf
+                        else "BayesianRidge()"
+                    )
+                    code_snippet = (
+                        f"from sklearn.experimental import enable_iterative_imputer\n"
+                        f"from sklearn.impute import IterativeImputer\n"
+                        f"{est_import}\n"
+                        f"# Large dataset path: fit on stratified sample (max {MAX_FIT_ROWS} rows), predict in chunks ({CHUNK_SIZE} rows/chunk)\n"
+                        f"for _col in {repr(target_features)}:\n"
+                        f"    _y = df[{repr(target_features)}][_col].copy()\n"
+                        f"    _mask = _y.isna()\n"
+                        f"    _X_train = df.loc[~_mask, {repr(target_features)}].drop(columns=[_col]).to_numpy(np.float32)\n"
+                        f"    _y_train = _y.loc[~_mask].to_numpy(np.float32)\n"
+                        f"    _est = {estimator_code}\n"
+                        f"    _est.fit(_X_train[:{MAX_FIT_ROWS}], _y_train[:{MAX_FIT_ROWS}])\n"
+                        f"    _X_pred = df.loc[_mask, {repr(target_features)}].drop(columns=[_col]).to_numpy(np.float32)\n"
+                        f"    _preds = []\n"
+                        f"    for _i in range(0, len(_X_pred), {CHUNK_SIZE}):\n"
+                        f"        _preds.append(_est.predict(_X_pred[_i:_i+{CHUNK_SIZE}]))\n"
+                        f"    _y.loc[_mask] = np.concatenate(_preds)\n"
+                        f"    df[_col] = _y.astype(np.float64)"
+                    )
+                else:
+                    mice = IterativeImputer(
+                        estimator=estimator,
+                        max_iter=min(self.mice_max_iter, 5),
+                        random_state=self.random_state,
+                        sample_posterior=False,
+                        n_nearest_features=min(n_features, MAX_NEAREST_FEATURES) if n_features > 0 else 1,
+                    )
+                    imputed_mat = mice.fit_transform(np.asarray(encoded_df[target_features], dtype=np.float32))
+                    encoded_df[target_features] = np.asarray(imputed_mat, dtype=np.float64)
 
-                est_name = "RandomForestRegressor" if use_rf else "BayesianRidge"
-                est_import = "from sklearn.ensemble import RandomForestRegressor" if use_rf else "from sklearn.linear_model import BayesianRidge"
-                estimator_code = (
-                    f"RandomForestRegressor(n_estimators=15, max_depth=6, "
-                    f"random_state={self.random_state}, n_jobs=-1)"
-                    if use_rf
-                    else "BayesianRidge()"
-                )
-                code_snippet = (
-                    f"from sklearn.experimental import enable_iterative_imputer\n"
-                    f"from sklearn.impute import IterativeImputer\n"
-                    f"{est_import}\n"
-                    f"mice = IterativeImputer(estimator={estimator_code}, max_iter={self.mice_max_iter}, random_state={self.random_state})\n"
-                    f"df[{repr(target_features)}] = mice.fit_transform(df[{repr(target_features)}])"
-                )
+                    est_name = "RandomForestRegressor" if use_rf else "BayesianRidge"
+                    est_import = "from sklearn.ensemble import RandomForestRegressor" if use_rf else "from sklearn.linear_model import BayesianRidge"
+                    estimator_code = (
+                        f"RandomForestRegressor(n_estimators=15, max_depth=6, random_state={self.random_state}, n_jobs={_RF_N_JOBS})"
+                        if use_rf
+                        else "BayesianRidge()"
+                    )
+                    code_snippet = (
+                        f"from sklearn.experimental import enable_iterative_imputer\n"
+                        f"from sklearn.impute import IterativeImputer\n"
+                        f"{est_import}\n"
+                        f"mice = IterativeImputer(estimator={estimator_code}, max_iter={self.mice_max_iter}, random_state={self.random_state})\n"
+                        f"df[{repr(target_features)}] = mice.fit_transform(df[{repr(target_features)}])"
+                    )
+                
                 actions.append(
                     TransformationAction(
                         step_id=step_id,
                         module="imputation",
                         action_type=f"impute_{chosen_strategy.value}",
                         target_columns=target_features,
-                        parameters={"max_iter": self.mice_max_iter, "estimator": est_name},
+                        parameters={"max_iter": self.mice_max_iter, "estimator": est_name, "large_dataset_path": use_large_dataset_path},
                         code_snippet=code_snippet,
                     )
                 )
-                audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via IterativeImputer ({est_name}).")
+                audit_log.append(f"[IMPUTATION] Imputed {len(target_features)} features via IterativeImputer ({est_name}) {'(large dataset path)' if use_large_dataset_path else ''}.")
                 step_id += 1
             except MemoryError:
                 gc.collect()

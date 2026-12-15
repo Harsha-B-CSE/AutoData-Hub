@@ -55,7 +55,8 @@ def _chunk_size(context: dict) -> int:
     return CHUNK_SAMPLES
 
 
-def _load_model(device: str):
+def _safe_load_model(device: str):
+    """Load MossFormer2 model with graceful CUDA DLL load failure handling."""
     import torch
     from clearvoice import ClearVoice
 
@@ -66,7 +67,25 @@ def _load_model(device: str):
     weight = directory / "last_best_checkpoint.pt"
     if marker.read_text(encoding="ascii").strip() != weight.name or not weight.is_file():
         raise VoiceEnhancementError(f"{MODEL_NAME} checkpoint is unavailable.")
-    engine = ClearVoice(task="speech_enhancement", model_names=[MODEL_NAME])
+
+    try:
+        engine = ClearVoice(task="speech_enhancement", model_names=[MODEL_NAME])
+    except (OSError, RuntimeError, MemoryError) as exc:
+        # Handle WinError 1455 (paging file too small) and other CUDA DLL load failures
+        exc_str = str(exc).lower()
+        if "winerror 1455" in exc_str or "paging file" in exc_str or "cublas" in exc_str:
+            import gc
+            gc.collect()
+            if device == "cuda":
+                # Retry on CPU
+                torch.cuda.empty_cache()
+                engine = ClearVoice(task="speech_enhancement", model_names=[MODEL_NAME])
+                device = "cpu"  # Update device to reflect actual placement
+            else:
+                raise
+        else:
+            raise
+
     network = engine.models[0]
     if network.name != MODEL_NAME or next(network.model.parameters()).device.type != device:
         raise VoiceEnhancementError(f"{MODEL_NAME} did not initialize on {device}.")
@@ -89,6 +108,11 @@ def _load_model(device: str):
     return infer
 
 
+def _load_model(device: str):
+    """Backwards-compatible wrapper that delegates to _safe_load_model."""
+    return _safe_load_model(device)
+
+
 def _enhance_chunks(audio: np.ndarray) -> tuple[np.ndarray, dict]:
     if audio.ndim not in (1, 2) or not audio.size or not np.isfinite(audio).all():
         raise VoiceEnhancementError("Expected non-empty, finite 48 kHz audio.")
@@ -109,6 +133,18 @@ def _enhance_chunks(audio: np.ndarray) -> tuple[np.ndarray, dict]:
         model = _load_model(info["device"])
         if cuda:
             info = resolve_execution_device()
+    except (OSError, RuntimeError, MemoryError) as exc:
+        # Handle WinError 1455 (paging file too small) and other CUDA DLL load failures
+        exc_str = str(exc).lower()
+        if "winerror 1455" in exc_str or "paging file" in exc_str or "cublas" in exc_str:
+            import gc
+            gc.collect()
+            # Fall back to CPU
+            info = {"device": "cpu", "device_name": "CPU", "vram_total_bytes": 0}
+            model = _load_model("cpu")
+            cuda = False
+        else:
+            raise VoiceEnhancementError(f"Cannot load {MODEL_NAME}: {exc}") from exc
     except Exception as exc:
         raise VoiceEnhancementError(f"Cannot load {MODEL_NAME}: {exc}") from exc
 

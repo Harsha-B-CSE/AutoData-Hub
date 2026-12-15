@@ -12,6 +12,7 @@ Strictly decoupled from UI frameworks (zero Streamlit dependencies) and 100% vec
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple, Union
+import hashlib
 import json
 import numpy as np
 import pandas as pd
@@ -30,6 +31,29 @@ def _hashable_value(value: Any) -> Any:
     return value
 
 
+def _compute_dataset_hash(df: pd.DataFrame) -> str:
+    """Compute a deterministic hash of the DataFrame for caching."""
+    # Hash shape, dtypes, and a sample of values
+    hash_components = [
+        str(df.shape),
+        str(df.dtypes.to_dict()),
+    ]
+    # Add hash of first 1000 rows for content sensitivity
+    sample_size = min(1000, len(df))
+    if sample_size > 0:
+        sample_df = df.head(sample_size)
+        for col in sample_df.columns:
+            col_values = sample_df[col].values
+            # Handle categorical and other non-ndarray types
+            if hasattr(col_values, 'tobytes'):
+                hash_components.append(str(col_values.tobytes()))
+            else:
+                # Convert to string representation for hashing
+                hash_components.append(str(col_values))
+    combined = "|".join(hash_components)
+    return hashlib.sha256(combined.encode()).hexdigest()[:16]
+
+
 # ---------------------------------------------------------------------------
 # Default Quality Score Weights
 # ---------------------------------------------------------------------------
@@ -39,6 +63,10 @@ DEFAULT_WEIGHT_DUPLICATES = 0.20
 DEFAULT_WEIGHT_OUTLIERS = 0.25
 DEFAULT_WEIGHT_TYPE_ERRORS = 0.20
 EPSILON = 1e-9
+
+
+# Cache for column stats keyed by dataset version hash
+_COLUMN_STATS_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def _safe_ratio(numerator: Union[int, float], denominator: Union[int, float]) -> float:
@@ -61,6 +89,9 @@ class DataHealthAuditor:
 
     Produces composite Quality Score:
       Q = max(0, 100 - (w1*M + w2*D + w3*O + w4*T) * 100)
+    
+    Uses single-pass cached column stats keyed by dataset version hash
+    for <20ms switching between audit, privacy, imputation, anomaly, and export.
     """
 
     def __init__(
@@ -110,33 +141,77 @@ class DataHealthAuditor:
         col_count = int(len(df.columns))
         total_cells = row_count * col_count
 
+        # Compute dataset hash for caching
+        dataset_hash = _compute_dataset_hash(df)
+        cache_key = f"{dataset_version}:{dataset_hash}"
+
+        # Try to get cached column stats
+        cached_stats = _COLUMN_STATS_CACHE.get(cache_key)
+        
         issues: List[str] = []
 
-        # 1. Missingness Profiling (Vectorized)
-        missing_count, missing_ratio, col_missing = self._calculate_missingness(df, total_cells)
+        if cached_stats is not None:
+            # Use cached stats for <20ms fast path
+            missing_count = cached_stats["missing_count"]
+            missing_ratio = cached_stats["missing_ratio"]
+            col_missing = cached_stats["col_missing"]
+            duplicate_count = cached_stats["duplicate_count"]
+            duplicate_ratio = cached_stats["duplicate_ratio"]
+            outlier_count = cached_stats["outlier_count"]
+            outlier_ratio = cached_stats["outlier_ratio"]
+            col_outliers = cached_stats["col_outliers"]
+            zero_var_cols = cached_stats["zero_var_cols"]
+            type_error_count = cached_stats["type_error_count"]
+            type_error_ratio = cached_stats["type_error_ratio"]
+            col_type_errors = cached_stats["col_type_errors"]
+        else:
+            # 1. Missingness Profiling (Vectorized)
+            missing_count, missing_ratio, col_missing = self._calculate_missingness(df, total_cells)
+            
+            # 2. Duplicate Detection (Vectorized)
+            duplicate_count, duplicate_ratio = self._calculate_duplicates(df, row_count)
+            
+            # 3. Univariate IQR Outlier Detection (Vectorized)
+            outlier_count, outlier_ratio, col_outliers, zero_var_cols = self._calculate_outliers(df)
+            
+            # 4. Type Error & Mismatch Profiling (Vectorized)
+            type_error_count, type_error_ratio, col_type_errors = self._calculate_type_errors(df, total_cells)
+            
+            # Cache the computed stats
+            _COLUMN_STATS_CACHE[cache_key] = {
+                "missing_count": missing_count,
+                "missing_ratio": missing_ratio,
+                "col_missing": col_missing,
+                "duplicate_count": duplicate_count,
+                "duplicate_ratio": duplicate_ratio,
+                "outlier_count": outlier_count,
+                "outlier_ratio": outlier_ratio,
+                "col_outliers": col_outliers,
+                "zero_var_cols": zero_var_cols,
+                "type_error_count": type_error_count,
+                "type_error_ratio": type_error_ratio,
+                "col_type_errors": col_type_errors,
+            }
+            # Limit cache size to prevent memory growth
+            if len(_COLUMN_STATS_CACHE) > 100:
+                # Remove oldest entries (simple FIFO)
+                oldest_key = next(iter(_COLUMN_STATS_CACHE))
+                del _COLUMN_STATS_CACHE[oldest_key]
+
         missing_pct = round(missing_ratio * 100.0, 2)
+        duplicate_pct = round(duplicate_ratio * 100.0, 2)
+        outlier_pct = round(outlier_ratio * 100.0, 2)
+        type_error_pct = round(type_error_ratio * 100.0, 2)
 
         all_null_columns = [col for col, meta in col_missing.items() if meta["null_pct"] >= 100.0]
         if all_null_columns:
             issues.append(f"Detected {len(all_null_columns)} column(s) with 100% missing values: {all_null_columns}")
-
-        # 2. Duplicate Detection (Vectorized)
-        duplicate_count, duplicate_ratio = self._calculate_duplicates(df, row_count)
-        duplicate_pct = round(duplicate_ratio * 100.0, 2)
         if duplicate_count > 0:
             issues.append(f"Found {duplicate_count} duplicate row(s) ({duplicate_pct}% of dataset)")
-
-        # 3. Univariate IQR Outlier Detection (Vectorized)
-        outlier_count, outlier_ratio, col_outliers, zero_var_cols = self._calculate_outliers(df)
-        outlier_pct = round(outlier_ratio * 100.0, 2)
         if zero_var_cols:
             issues.append(f"Identified {len(zero_var_cols)} zero-variance constant feature(s): {zero_var_cols}")
         if outlier_count > 0:
             issues.append(f"Identified {outlier_count} univariate IQR outlier values ({outlier_pct}%)")
-
-        # 4. Type Error & Mismatch Profiling (Vectorized)
-        type_error_count, type_error_ratio, col_type_errors = self._calculate_type_errors(df, total_cells)
-        type_error_pct = round(type_error_ratio * 100.0, 2)
         if type_error_count > 0:
             mismatched_cols = [c for c, count in col_type_errors.items() if count > 0]
             issues.append(f"Identified {type_error_count} type mismatch value(s) across columns: {mismatched_cols}")

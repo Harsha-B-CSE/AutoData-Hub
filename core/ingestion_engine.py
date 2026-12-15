@@ -27,6 +27,20 @@ import sqlalchemy
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine
 
+try:
+    import pyarrow as pa
+    import pyarrow.csv as pv
+    import pyarrow.parquet as pq
+    PYARROW_AVAILABLE = True
+except ImportError:
+    PYARROW_AVAILABLE = False
+
+try:
+    import polars as pl
+    POLARS_AVAILABLE = True
+except ImportError:
+    POLARS_AVAILABLE = False
+
 
 # ---------------------------------------------------------------------------
 # Database Connector Configuration & Abstraction
@@ -306,9 +320,24 @@ def detect_delimiter(
 
 # Null string sentinel values to normalize across tabular ingestion
 DEFAULT_NULL_STRINGS = frozenset([
-    "n/a", "na", "-", "--", "null", "none", "?", "", "nan",
-    "undefined", "n.a.", "null", "none", "#n/a", "n/a", "nil"
+    "", "na", "n/a", "null", "none", "nan", "?", "undefined", "n.a.", "#n/a", "nil", "na", "n/a"
 ])
+
+# PyArrow CSV read options with comprehensive null value normalization
+ARROW_CSV_READ_OPTIONS = pv.ReadOptions(
+    use_threads=True,
+    block_size=64 * 1024 * 1024,  # 64 MB blocks for parallel parsing
+)
+ARROW_CSV_PARSE_OPTIONS = pv.ParseOptions(
+    delimiter=",",  # Will be overridden by detect_delimiter
+    newlines_in_values=False,
+)
+ARROW_CSV_CONVERT_OPTIONS = pv.ConvertOptions(
+    null_values=list(DEFAULT_NULL_STRINGS),
+    strings_can_be_null=True,
+    include_columns=None,  # All columns
+    auto_dict_encode=False,
+)
 
 
 def sanitize_strings_vectorized(
@@ -388,6 +417,11 @@ def sanitize_strings_vectorized(
 
 
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+# Automatic memory optimization is applied only to large tables. The
+# float64 -> float32 downcast is lossy (0.9 becomes 0.899999976...), so small
+# user uploads keep full precision while large datasets still get the savings.
+_MEMORY_OPTIMIZE_MIN_ROWS = 100_000
 
 
 def optimize_dataframe_memory(df: pd.DataFrame) -> pd.DataFrame:
@@ -530,16 +564,47 @@ def read_delimited(
 ) -> Union[pd.DataFrame, Iterator[pd.DataFrame]]:
     """
     Ingests delimited text files (.csv, .tsv, .txt) with automated sniffers.
+    Uses PyArrow for fast, parallel CSV parsing with native null value normalization.
+    Falls back to pandas C engine when PyArrow is unavailable.
     """
     det_encoding = encoding or detect_encoding(file_source)
     det_delimiter = delimiter or detect_delimiter(file_source, encoding=det_encoding)
 
+    # PyArrow-accelerated path
+    if PYARROW_AVAILABLE and chunksize is None and isinstance(file_source, (str, Path)):
+        try:
+            parse_opts = pv.ParseOptions(delimiter=det_delimiter)
+            convert_opts = pv.ConvertOptions(
+                null_values=list(DEFAULT_NULL_STRINGS),
+                strings_can_be_null=True,
+                include_columns=None,
+                auto_dict_encode=False,
+            )
+            table = pv.read_csv(
+                file_source,
+                read_options=ARROW_CSV_READ_OPTIONS,
+                parse_options=parse_opts,
+                convert_options=convert_opts,
+                encoding=det_encoding,
+            )
+            return table.to_pandas(
+                split_blocks=True,
+                self_destruct=True,
+                dtype_backend="numpy_nullable",
+            )
+        except Exception:
+            # Fall back to pandas C engine
+            pass
+
+    # Fallback: pandas C engine with native na_values
     return pd.read_csv(
         file_source,
         delimiter=det_delimiter,
         encoding=det_encoding,
         chunksize=chunksize,
         low_memory=False,
+        na_values=list(DEFAULT_NULL_STRINGS),
+        keep_default_na=True,
         **kwargs,
     )
 
@@ -624,6 +689,7 @@ def read_arrow(
 ) -> pd.DataFrame:
     """
     Ingests Apache Parquet (.parquet) or Feather (.feather) datasets via pyarrow.
+    Uses PyArrow engine for zero-copy reads where possible.
     """
     path_str = str(file_source).lower() if isinstance(file_source, (str, Path)) else ""
     is_feather = (format_type == "feather") or path_str.endswith(".feather")
@@ -852,5 +918,9 @@ def ingest_dataset(
 
     if parse_dates:
         df = parse_mixed_dates(df, date_columns=date_columns)
+
+    # 4. Memory Optimization: only worth the lossy float32 downcast on large tables
+    if len(df) >= _MEMORY_OPTIMIZE_MIN_ROWS:
+        df = optimize_dataframe_memory(df)
 
     return df

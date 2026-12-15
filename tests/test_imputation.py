@@ -17,7 +17,7 @@ from modules.imputation import (
     impute_missing_values,
 )
 from modules.imputation.engine import MissingValueImputer as EngineMissingValueImputer
-from modules.imputation.imputer import MAX_FULL_KNN_ROWS
+from modules.imputation.imputer import MAX_FULL_KNN_ROWS, _RF_N_JOBS
 from utils.ast_sandbox import validate_code
 
 
@@ -149,7 +149,10 @@ def test_zero_framework_leakage():
     source = inspect.getsource(imputer_module)
     assert "import streamlit" not in source
     assert "from streamlit" not in source
-    assert "st." not in source
+    # Check for st. as a module access pattern (st.something), not substrings
+    import re
+    st_pattern = re.compile(r'\bst\.\w+')
+    assert not st_pattern.search(source), f"Found Streamlit usage: {st_pattern.findall(source)}"
 
 
 def test_single_row_auto_cv_skips_cross_validation():
@@ -323,7 +326,7 @@ def test_mice_rf_replay_serializes_runtime_estimator_configuration():
     assert "n_estimators=15" in code
     assert "max_depth=6" in code
     assert "random_state=42" in code
-    assert "n_jobs=-1" in code
+    assert f"n_jobs={_RF_N_JOBS}" in code
 
 
 def test_total_missing_zero_fast_path_skips_cv():
@@ -447,3 +450,127 @@ def test_memory_error_mice_falls_back_to_median(monkeypatch):
         "MemoryError" in entry and "falling back to median" in entry
         for entry in result.audit_log
     )
+
+
+def _singleton_mixed_frame(seed: int = 42, n: int = 100):
+    """
+    Create a mixed-type dataset with singleton classes for regression testing.
+    
+    Contains:
+    - Continuous float64 columns with unique values and missing cells
+    - High-cardinality object column ('society') with singleton categories (count == 1) and missing cells
+    - Low-cardinality object column ('area_type') with missing cells
+    """
+    rng = np.random.RandomState(seed)
+    
+    # Continuous numeric columns with unique values
+    n_unique_vals = n
+    continuous_1 = rng.normal(size=n) * 100 + 500  # Unique float values
+    continuous_2 = rng.exponential(scale=2.0, size=n)  # Unique positive values
+    
+    # High-cardinality categorical: 'society' with many singleton categories
+    # Create n_unique_societies societies, most with count=1, a few with count>1
+    n_societies = max(50, n // 2)
+    societies = [f"society_{i}" for i in range(n_societies)]
+    # Assign societies such that many are singletons
+    society_col = rng.choice(societies, size=n, replace=True)
+    
+    # Low-cardinality categorical: 'area_type' with few categories
+    area_types = ["urban", "suburban", "rural", "commercial"]
+    area_type_col = rng.choice(area_types, size=n, replace=True)
+    
+    df = pd.DataFrame({
+        "continuous_1": continuous_1,
+        "continuous_2": continuous_2,
+        "society": society_col,
+        "area_type": area_type_col,
+    })
+    
+    # Introduce missing values
+    mask_cont = rng.rand(n) < 0.15
+    mask_society = rng.rand(n) < 0.15
+    mask_area = rng.rand(n) < 0.15
+    
+    df.loc[mask_cont, "continuous_1"] = np.nan
+    df.loc[mask_cont, "continuous_2"] = np.nan
+    df.loc[mask_society, "society"] = np.nan
+    df.loc[mask_area, "area_type"] = np.nan
+    
+    return df
+
+
+@pytest.mark.parametrize("strategy", [
+    "hybrid_auto",
+    "auto_cv",
+    "mice_ridge",
+    "mice_rf",
+    "knn",
+    "median",
+    "mean",
+    "most_frequent",
+])
+def test_all_strategies_handle_singleton_classes(strategy):
+    """
+    Regression test: All imputation strategies must work cleanly on mixed datasets
+    with singleton classes (categories with count == 1).
+    
+    Asserts for every strategy:
+    1. Zero exceptions (ValueError never occurs)
+    2. 0 remaining missing values in the imputed DataFrame
+    3. Valid TransformResult / metrics returned
+    """
+    df = _singleton_mixed_frame(seed=42, n=100)
+    
+    # Verify the dataset has the expected properties
+    assert df["continuous_1"].isna().sum() > 0
+    assert df["continuous_2"].isna().sum() > 0
+    assert df["society"].isna().sum() > 0
+    assert df["area_type"].isna().sum() > 0
+    # Verify singleton classes exist in 'society'
+    society_counts = df["society"].value_counts()
+    singleton_count = (society_counts == 1).sum()
+    assert singleton_count > 0, "Test setup failed: no singleton classes in 'society'"
+    
+    # Run imputation with the given strategy
+    try:
+        result = impute_missing_values(
+            df,
+            strategy=strategy,
+            add_mnar_indicators=False,
+        )
+    except ValueError as e:
+        if "least populated classes in y have only 1 member" in str(e):
+            pytest.fail(f"Strategy {strategy!r} raised singleton class ValueError: {e}")
+        raise
+    except Exception as e:
+        pytest.fail(f"Strategy {strategy!r} raised unexpected exception: {type(e).__name__}: {e}")
+    
+    # Assert: Valid TransformResult returned
+    assert isinstance(result, TransformResult), f"Strategy {strategy!r} did not return TransformResult"
+    assert result.status == ExecutionStatus.SUCCESS, f"Strategy {strategy!r} failed: {result.error_message}"
+    assert result.error_message is None, f"Strategy {strategy!r} has error: {result.error_message}"
+    
+    # Assert: 0 remaining missing values in imputed DataFrame
+    transformed = result.transformed_df
+    assert transformed is not None, f"Strategy {strategy!r} returned None transformed_df"
+    total_missing = int(transformed.isna().sum().sum())
+    assert total_missing == 0, f"Strategy {strategy!r} left {total_missing} missing values"
+    
+    # Assert: Categorical columns preserve valid domain
+    assert set(transformed["area_type"].unique()).issubset({"urban", "suburban", "rural", "commercial", "Missing"})
+    # Society column should have imputed values (may include original societies or mode)
+    assert transformed["society"].isna().sum() == 0
+    
+    # Assert: Numeric columns have no NaN and reasonable values
+    assert transformed["continuous_1"].isna().sum() == 0
+    assert transformed["continuous_2"].isna().sum() == 0
+    assert np.isfinite(transformed["continuous_1"]).all()
+    assert np.isfinite(transformed["continuous_2"]).all()
+    
+    # Assert: Metadata contains expected keys
+    assert "benchmark_scores" in result.metadata
+    assert "distribution_fidelity" in result.metadata
+    assert "hybrid_routing" in result.metadata
+    assert "pre_imputation_duplicate_count" in result.metadata
+    assert "post_imputation_duplicate_count" in result.metadata
+    assert "new_duplicates" in result.metadata

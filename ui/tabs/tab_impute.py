@@ -144,13 +144,7 @@ def _cached_cv_benchmark(
     return imputer.benchmark_dataset(src_df, target_cols=cols)
 
 
-@_SAFE_FRAGMENT
 def _render_strategy_panel() -> tuple[str, dict, bool, bool, bool]:
-    """Renders imputation strategy controls (fragment-isolated from full app reruns)."""
-    return _render_strategy_controls()
-
-
-def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
     """Renders imputation strategy controls and returns selected config."""
     st.markdown(section_header("🧩 Imputation Strategy"), unsafe_allow_html=True)
 
@@ -186,6 +180,7 @@ def _render_strategy_controls() -> tuple[str, dict, bool, bool, bool]:
             key="btn_run_impute",
             width="stretch",
             help="Fills missing values using the selected strategy and registers `v2_imputed`.",
+            type="primary",
         )
 
     with st.expander("Advanced Options", expanded=False):
@@ -582,13 +577,10 @@ def _commit_imputed_dataset(
 
     # Register v2_imputed in the DatasetManager tier-1 ledger used by
     # sidebar/export/anomaly/privacy flows.
-    try:
-        _dm = DatasetManager()
-        if _dm.has_version("v2_imputed"):
-            _dm.delete_version("v2_imputed")
-        _dm.register_version("v2_imputed", transformed_df.copy(deep=True), set_active=True)
-    except Exception:
-        pass
+    _dm = DatasetManager()
+    if _dm.has_version("v2_imputed"):
+        _dm.delete_version("v2_imputed")
+    _dm.register_version("v2_imputed", transformed_df.copy(deep=True), set_active=True)
 
     # Persist an imputation report/manifest for downstream consumers.
     state["imputation_report"] = {
@@ -742,7 +734,7 @@ def render_impute_tab(
         if src_df is None:
             st.error("Upload a dataset before running imputation.")
         else:
-            with st.spinner("Evaluating CV-RMSE across MICE, KNN, and Simple Imputers..."):
+            with st.spinner("Benchmarking imputers on 600-row validation sample & fitting dataset..."):
                 try:
                     retained_actions = [
                         action

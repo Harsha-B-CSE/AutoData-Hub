@@ -26,6 +26,7 @@ Strictly decoupled from UI frameworks (zero Streamlit dependencies).
 from __future__ import annotations
 
 import datetime
+import sys
 import warnings
 from dataclasses import dataclass, field
 from enum import Enum
@@ -50,6 +51,13 @@ from modules.anomaly.calibrator import (
     calibrate_ensemble_scores,
     compute_individual_flags,
 )
+
+
+# On Windows, ``n_jobs=-1`` spawns ``loky`` worker processes that re-import the
+# full scientific stack (tens of seconds). IsolationForest tree scoring and LOF
+# are already fast single-threaded, so use the main process there. The
+# OpenMP-threaded HistGradientBoosting estimators elsewhere keep their defaults.
+_N_JOBS = 1 if sys.platform == "win32" else -1
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +110,14 @@ class AnomalyConfig:
     k_sigma: float = 3.0
     min_vote_ratio: float = 0.66
     generate_artifacts: bool = True
+
+    # Chunked scoring for large datasets
+    CHUNK_SIZE = 100000
+    MAX_FIT_ROWS = 50000
+    # Bounded (novelty) fitting for quadratically-scaling detectors on large tables
+    MAX_LOF_FIT_ROWS = 2000
+    MAX_SVM_FIT_ROWS = 5000
+    SCORE_CHUNK_SIZE = 20000
 
     def __post_init__(self) -> None:
         if not 0.0 < self.contamination < 1.0:
@@ -181,10 +197,21 @@ class EnsembleAnomalyDetector:
     # -----------------------------------------------------------------------
 
     def _run_isolation_forest(self, X: np.ndarray) -> DetectorScore:
-        """Runs Isolation Forest on numeric matrix X."""
+        """Runs Isolation Forest on numeric matrix X with chunked scoring for large datasets."""
         cfg = self.config
+        n_rows = X.shape[0]
+        use_chunked = n_rows > cfg.CHUNK_SIZE
+        
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
+            # For large datasets, fit on a stratified sample
+            if n_rows > cfg.MAX_FIT_ROWS:
+                rng = np.random.RandomState(cfg.random_state)
+                fit_indices = rng.choice(n_rows, size=cfg.MAX_FIT_ROWS, replace=False)
+                X_fit = X[fit_indices]
+            else:
+                X_fit = X
+            
             iso = IsolationForest(
                 n_estimators=cfg.n_estimators,
                 contamination=(
@@ -192,17 +219,26 @@ class EnsembleAnomalyDetector:
                     else cfg.contamination
                 ),
                 random_state=cfg.random_state,
-                n_jobs=-1,
+                n_jobs=_N_JOBS,
             )
-            iso.fit(X)
-            raw = iso.score_samples(X)         # Lower = more anomalous
-            flags = iso.predict(X)             # -1 = outlier, 1 = normal
+            iso.fit(X_fit)
+            
+            # Score in chunks for large datasets
+            if use_chunked:
+                raw_scores = np.empty(n_rows, dtype=float)
+                for start in range(0, n_rows, cfg.CHUNK_SIZE):
+                    end = min(start + cfg.CHUNK_SIZE, n_rows)
+                    raw_scores[start:end] = iso.score_samples(X[start:end])
+                flags = np.where(raw_scores < np.percentile(raw_scores, cfg.contamination * 100), -1, 1)
+            else:
+                raw_scores = iso.score_samples(X)
+                flags = iso.predict(X)
 
-        probs = _calibrate_scores(raw, invert=True)
+        probs = _calibrate_scores(raw_scores, invert=True)
         n_detected = int((flags == -1).sum())
         return DetectorScore(
             algorithm=AnomalyAlgorithm.ISOLATION_FOREST,
-            raw_scores=raw,
+            raw_scores=raw_scores,
             binary_flags=flags,
             calibrated_probs=probs,
             n_detected=n_detected,
@@ -210,22 +246,51 @@ class EnsembleAnomalyDetector:
         )
 
     def _run_lof(self, X: np.ndarray) -> DetectorScore:
-        """Runs Local Outlier Factor on numeric matrix X."""
+        """Runs Local Outlier Factor on numeric matrix X.
+
+        LOF neighbour queries scale with the reference-set size, so large
+        tables fit a deterministic bounded sample with ``novelty=True`` and
+        score every row in chunks. Small tables keep the exact transductive
+        ``fit_predict`` behaviour.
+        """
         cfg = self.config
-        n_neighbors = min(cfg.lof_n_neighbors, max(1, len(X) - 1))
+        X_arr = np.asarray(X)
+        n_rows = X_arr.shape[0]
+        n_neighbors = min(cfg.lof_n_neighbors, max(1, n_rows - 1))
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            lof = LocalOutlierFactor(
-                n_neighbors=n_neighbors,
-                contamination=(
-                    "auto" if cfg.threshold_mode == "adaptive_3sigma"
-                    else cfg.contamination
-                ),
-                novelty=False,
-                n_jobs=-1,
-            )
-            flags = lof.fit_predict(X)         # -1 = outlier, 1 = normal
-            raw = lof.negative_outlier_factor_  # More negative = more anomalous
+            if n_rows > cfg.MAX_LOF_FIT_ROWS:
+                rng = np.random.RandomState(cfg.random_state)
+                fit_indices = rng.choice(
+                    n_rows, size=cfg.MAX_LOF_FIT_ROWS, replace=False
+                )
+                lof = LocalOutlierFactor(
+                    n_neighbors=min(
+                        cfg.lof_n_neighbors, max(1, len(fit_indices) - 1)
+                    ),
+                    novelty=True,
+                    n_jobs=_N_JOBS,
+                )
+                lof.fit(X_arr[fit_indices])
+                raw = np.empty(n_rows, dtype=float)
+                for start in range(0, n_rows, cfg.SCORE_CHUNK_SIZE):
+                    end = min(start + cfg.SCORE_CHUNK_SIZE, n_rows)
+                    raw[start:end] = lof.score_samples(X_arr[start:end])
+                flags = np.where(
+                    raw < np.percentile(raw, cfg.contamination * 100), -1, 1
+                )
+            else:
+                lof = LocalOutlierFactor(
+                    n_neighbors=n_neighbors,
+                    contamination=(
+                        "auto" if cfg.threshold_mode == "adaptive_3sigma"
+                        else cfg.contamination
+                    ),
+                    novelty=False,
+                    n_jobs=_N_JOBS,
+                )
+                flags = lof.fit_predict(X_arr)         # -1 = outlier, 1 = normal
+                raw = lof.negative_outlier_factor_  # More negative = more anomalous
 
         probs = _calibrate_scores(raw, invert=True)
         n_detected = int((flags == -1).sum())
@@ -239,10 +304,16 @@ class EnsembleAnomalyDetector:
         )
 
     def _run_one_class_svm(self, X: np.ndarray) -> DetectorScore:
-        """Runs One-Class SVM on numeric matrix X (max_features_svm features)."""
+        """Runs One-Class SVM on numeric matrix X (max_features_svm features).
+
+        Kernel evaluation scales with the support-vector set, so large tables
+        fit a deterministic bounded sample and score every row in chunks.
+        """
         cfg = self.config
         # Clip to max features to avoid quadratic kernel cost on wide datasets
         X_svm = X[:, : cfg.max_features_svm] if X.shape[1] > cfg.max_features_svm else X
+        X_svm = np.asarray(X_svm)
+        n_rows = X_svm.shape[0]
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -250,9 +321,21 @@ class EnsembleAnomalyDetector:
                 nu=cfg.svm_nu,
                 kernel=cfg.svm_kernel,
             )
-            svm.fit(X_svm)
-            raw = svm.decision_function(X_svm)  # Negative = outlier side
-            flags = svm.predict(X_svm)           # -1 = outlier, 1 = normal
+            if n_rows > cfg.MAX_SVM_FIT_ROWS:
+                rng = np.random.RandomState(cfg.random_state)
+                fit_indices = rng.choice(
+                    n_rows, size=cfg.MAX_SVM_FIT_ROWS, replace=False
+                )
+                svm.fit(X_svm[fit_indices])
+                raw = np.empty(n_rows, dtype=float)
+                for start in range(0, n_rows, cfg.SCORE_CHUNK_SIZE):
+                    end = min(start + cfg.SCORE_CHUNK_SIZE, n_rows)
+                    raw[start:end] = svm.decision_function(X_svm[start:end])
+                flags = np.where(raw < 0.0, -1, 1)
+            else:
+                svm.fit(X_svm)
+                raw = svm.decision_function(X_svm)  # Negative = outlier side
+                flags = svm.predict(X_svm)           # -1 = outlier, 1 = normal
 
         probs = _calibrate_scores(raw, invert=True)
         n_detected = int((flags == -1).sum())
@@ -783,7 +866,7 @@ class EnsembleAnomalyDetector:
         if "isolation_forest" in successful_names:
             code_lines.extend([
                 f"_anomaly_iso = IsolationForest(n_estimators={self.config.n_estimators}, "
-                f"contamination={model_contamination!r}, random_state={self.config.random_state}, n_jobs=-1)",
+                f"contamination={model_contamination!r}, random_state={self.config.random_state}, n_jobs={_N_JOBS})",
                 "_anomaly_iso.fit(_anomaly_X)",
                 "_anomaly_raw_scores.append(-_anomaly_iso.score_samples(_anomaly_X))",
             ])
@@ -791,7 +874,7 @@ class EnsembleAnomalyDetector:
             code_lines.extend([
                 f"_anomaly_neighbors = min({self.config.lof_n_neighbors}, max(1, len(_anomaly_X) - 1))",
                 f"_anomaly_lof = LocalOutlierFactor(n_neighbors=_anomaly_neighbors, "
-                f"contamination={model_contamination!r}, n_jobs=-1)",
+                f"contamination={model_contamination!r}, n_jobs={_N_JOBS})",
                 "_anomaly_lof.fit_predict(_anomaly_X)",
                 "_anomaly_raw_scores.append(-_anomaly_lof.negative_outlier_factor_)",
             ])
