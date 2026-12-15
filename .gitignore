@@ -116,3 +116,5 @@ storage/versions/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+storage/versions/
