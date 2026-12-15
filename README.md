@@ -26,6 +26,43 @@ Before any organization can build reliable analytics, train AI models, or share 
 
 ---
 
+## Quick Start (CPU & GPU)
+
+**Step 1 — Clone and create a virtual environment:**
+
+```powershell
+git clone <repository-url>
+cd AutoData-Hub
+py -3.12 -m venv .venv-cpu   # CPU-only environment
+py -3.12 -m venv .venv-gpu   # NVIDIA GPU environment
+```
+
+**Step 2 — Install CPU or GPU dependencies (same weights either way):**
+
+```powershell
+.\.venv-cpu\Scripts\python.exe -m pip install -r requirements-cpu.txt
+.\.venv-gpu\Scripts\python.exe -m pip install -r requirements-gpu.txt
+```
+
+Both profiles use the **exact same model weights** — only the runtime wheels differ (CPU vs CUDA PyTorch / ONNX Runtime). Never install `onnxruntime` and `onnxruntime-gpu` in the same venv.
+
+**Step 3 — Download vision & voice weights (optional, checksum-verified):**
+
+```powershell
+python -m utils.setup_vision_models --all
+python -m utils.setup_voice_models
+```
+
+Tier-1 OpenCV works immediately even before downloading weights; the classical pipeline needs no downloads, and neural weights only unlock Tier-2 ONNX/PyTorch enhancement.
+
+**Step 4 — Launch the app:**
+
+```powershell
+streamlit run app.py
+```
+
+---
+
 ## 🗺️ Visual Platform Overview
 
 ```mermaid

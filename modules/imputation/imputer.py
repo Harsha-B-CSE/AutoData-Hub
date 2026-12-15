@@ -45,7 +45,7 @@ from modules.imputation.categorical_imputer import CategoricalClassifierImputer
 
 MAX_CV_ROWS = 1000               # cap rows used in auto_cv CV-RMSE benchmarking
 CV_N_SPLITS = 2                  # 2-fold CV for fast benchmarking
-MAX_KNN_ROWS = 2_500             # hard ceiling: KNNImputer is never fit on more rows
+MAX_KNN_ROWS = 15_000            # hard ceiling: KNNImputer is never fit on more rows
 MAX_FULL_KNN_ROWS = MAX_KNN_ROWS  # direct-fit threshold (alias for existing callers)
 KNN_SUBSAMPLE_ROWS = MAX_KNN_ROWS  # KNN fit subsample for larger tables
 KNN_CHUNK_SIZE = 2000            # KNN transform chunk size (bounds distance matrix)
@@ -61,7 +61,8 @@ FAST_PATH_MISSINGNESS_THRESHOLD = 0.01  # 1%
 # Large dataset handling thresholds
 HIGH_CARDINALITY_THRESHOLD = 25   # One-Hot encoding forbidden above this nunique
 LARGE_DATASET_ROWS = 25_000       # Switch to bounded sample + chunked path above this
-MAX_FIT_ROWS = 50_000             # Fit on stratified sample for datasets > this
+MAX_FIT_ROWS = 15_000             # Fit on stratified sample for datasets > this
+max_fit_rows = MAX_FIT_ROWS
 CHUNK_SIZE = 50_000               # Vectorized chunked prediction size
 HGB_MAX_ITER = 10                 # HistGradientBoosting max_iter (reduced for speed)
 HGB_MAX_BINS = 255                # HistGradientBoosting max_bins
@@ -543,6 +544,21 @@ class MissingValueImputer:
         for start in range(0, n_rows, KNN_CHUNK_SIZE):
             end = min(start + KNN_CHUNK_SIZE, n_rows)
             out[start:end] = knn.transform(X_arr[start:end])
+        return out
+
+    def _fit_transform_capped(self, imputer: Any, X: np.ndarray) -> np.ndarray:
+        """Fit an imputer on at most MAX_FIT_ROWS rows, then transform the full matrix in chunks."""
+        X_arr = np.asarray(X, dtype=np.float32)
+        n_rows = X_arr.shape[0]
+        if n_rows <= MAX_FIT_ROWS:
+            return np.asarray(imputer.fit_transform(X_arr), dtype=np.float64)
+        rng = np.random.RandomState(self.random_state)
+        sample_idx = rng.choice(n_rows, size=MAX_FIT_ROWS, replace=False)
+        imputer.fit(X_arr[sample_idx])
+        out = np.empty(X_arr.shape, dtype=np.float64)
+        for start in range(0, n_rows, CHUNK_SIZE):
+            end = min(start + CHUNK_SIZE, n_rows)
+            out[start:end] = imputer.transform(X_arr[start:end])
         return out
 
     def _median_fill_columns(
@@ -1105,8 +1121,9 @@ class MissingValueImputer:
                             sample_posterior=False,
                             n_nearest_features=n_nearest,
                         )
-                        imputed_mat = hybrid_mice.fit_transform(
-                            np.asarray(encoded_df[target_features], dtype=np.float32)
+                        imputed_mat = self._fit_transform_capped(
+                            hybrid_mice,
+                            np.asarray(encoded_df[target_features], dtype=np.float32),
                         )
                         for col, col_idx in zip(active_skewed, skewed_indices):
                             encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
@@ -1167,8 +1184,9 @@ class MissingValueImputer:
                             sample_posterior=False,
                             n_nearest_features=n_nearest,
                         )
-                        imputed_mat = hybrid_mice.fit_transform(
-                            np.asarray(encoded_df[target_features], dtype=np.float32)
+                        imputed_mat = self._fit_transform_capped(
+                            hybrid_mice,
+                            np.asarray(encoded_df[target_features], dtype=np.float32),
                         )
                         for col, col_idx in zip(active_skewed, skewed_indices):
                             encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
@@ -1296,8 +1314,9 @@ class MissingValueImputer:
                             sample_posterior=False,
                             n_nearest_features=n_nearest,
                         )
-                        imputed_mat = mice.fit_transform(
-                            np.asarray(encoded_df[target_features], dtype=np.float32)
+                        imputed_mat = self._fit_transform_capped(
+                            mice,
+                            np.asarray(encoded_df[target_features], dtype=np.float32),
                         )
                         for col, col_idx in zip(active_symmetric, symmetric_indices):
                             encoded_df[col] = np.asarray(imputed_mat, dtype=np.float64)[:, col_idx]
@@ -1496,7 +1515,10 @@ class MissingValueImputer:
                         sample_posterior=False,
                         n_nearest_features=min(n_features, MAX_NEAREST_FEATURES) if n_features > 0 else 1,
                     )
-                    imputed_mat = mice.fit_transform(np.asarray(encoded_df[target_features], dtype=np.float32))
+                    imputed_mat = self._fit_transform_capped(
+                        mice,
+                        np.asarray(encoded_df[target_features], dtype=np.float32),
+                    )
                     encoded_df[target_features] = np.asarray(imputed_mat, dtype=np.float64)
 
                     est_name = "RandomForestRegressor" if use_rf else "BayesianRidge"
@@ -1568,8 +1590,9 @@ class MissingValueImputer:
                             sample_posterior=False,
                             n_nearest_features=n_nearest_single,
                         )
-                        res = hybrid_single.fit_transform(
-                            np.asarray(encoded_df[pred_features], dtype=np.float32)
+                        res = self._fit_transform_capped(
+                            hybrid_single,
+                            np.asarray(encoded_df[pred_features], dtype=np.float32),
                         )
                         col_idx = pred_features.index(col)
                         encoded_df[col] = np.asarray(res, dtype=np.float64)[:, col_idx]

@@ -33,6 +33,27 @@ _PII_LABELS = {
 }
 
 
+def _privacy_dataset_fingerprint(df: pd.DataFrame) -> int:
+    """Deterministic content fingerprint used to invalidate stale scan errors."""
+    if df is None:
+        return 0
+    try:
+        value_hash = int(pd.util.hash_pandas_object(df, index=True).sum())
+    except (TypeError, ValueError):
+        value_hash = hash(df.shape)
+    return value_hash ^ hash(tuple(str(column) for column in df.columns))
+
+
+def _clear_privacy_scan_error() -> None:
+    """Drop any persisted Privacy Firewall error banner from session state."""
+    for key in (
+        "privacy_scan_error",
+        "privacy_scan_error_fingerprint",
+        "privacy_scan_error_strategy",
+    ):
+        st.session_state.pop(key, None)
+
+
 def render_privacy_tab(
     df: pd.DataFrame,
     module_result=None,
@@ -66,6 +87,18 @@ def render_privacy_tab(
     flash_message = st.session_state.pop("privacy_flash_message", None)
     if flash_message:
         st.success(flash_message)
+        st.toast(flash_message)
+        with st.status("Privacy scan complete!", expanded=False) as _completed_status:
+            _completed_status.update(label="Privacy scan complete!", state="complete", expanded=False)
+
+    current_fingerprint = _privacy_dataset_fingerprint(df)
+    if (
+        st.session_state.get("privacy_scan_error")
+        and st.session_state.get("privacy_scan_error_fingerprint") != current_fingerprint
+    ):
+        _clear_privacy_scan_error()
+    if st.session_state.get("privacy_scan_error"):
+        st.error(st.session_state["privacy_scan_error"])
 
     metrics = module_result.metrics if module_result else {}
     sanitized_df = (
@@ -179,41 +212,43 @@ def render_privacy_tab(
         )
 
     if run_privacy:
+        _clear_privacy_scan_error()
         src_df = st.session_state["dataset_versions"].get("v0_raw")
         if src_df is None:
             st.error("The raw dataset version is unavailable.")
         else:
-            with st.spinner("Scanning for Email, SSN, Credit Card (Luhn), and Phone patterns..."):
+            with st.status("Scanning dataset for PII and applying masking...", expanded=True) as status:
                 try:
                     from modules.privacy.detector import PIIDetector
 
+                    status.update(label="Scanning for Email, SSN, Credit Card (Luhn), and Phone patterns...", state="running", expanded=True)
                     detector = PIIDetector()
                     findings = detector.detect(src_df)
 
-                    with st.spinner("Applying salted SHA-256 hashing / redaction to selected columns..."):
-                        from modules.privacy.masker import PIIMasker
+                    status.update(label="Applying salted SHA-256 hashing / redaction to selected columns...", state="running", expanded=True)
+                    from modules.privacy.masker import PIIMasker
 
-                        masker = PIIMasker(
-                            session_salt=st.session_state.get("privacy_session_salt")
-                        )
-                        st.session_state["privacy_session_salt"] = masker.session_salt
+                    masker = PIIMasker(
+                        session_salt=st.session_state.get("privacy_session_salt")
+                    )
+                    st.session_state["privacy_session_salt"] = masker.session_salt
 
-                        downstream_modules = {"privacy", "imputation", "anomaly"}
-                        retained_actions = [
-                            action
-                            for action in st.session_state.get("action_ledger", [])
-                            if getattr(action, "module", None) not in downstream_modules
-                        ]
-                        start_step_id = max(
-                            (getattr(action, "step_id", 0) for action in retained_actions),
-                            default=0,
-                        ) + 1
-                        tr = masker.mask_dataframe(
-                            src_df,
-                            detections=findings,
-                            strategy_overrides={col: mode for col in findings},
-                            start_step_id=start_step_id,
-                        )
+                    downstream_modules = {"privacy", "imputation", "anomaly"}
+                    retained_actions = [
+                        action
+                        for action in st.session_state.get("action_ledger", [])
+                        if getattr(action, "module", None) not in downstream_modules
+                    ]
+                    start_step_id = max(
+                        (getattr(action, "step_id", 0) for action in retained_actions),
+                        default=0,
+                    ) + 1
+                    tr = masker.mask_dataframe(
+                        src_df,
+                        detections=findings,
+                        strategy_overrides={col: mode for col in findings},
+                        start_step_id=start_step_id,
+                    )
 
                     if tr.status == ExecutionStatus.SUCCESS and tr.transformed_df is not None:
                         changed_cells = sum(
@@ -292,11 +327,27 @@ def render_privacy_tab(
                             f"Privacy Firewall complete: {len(findings)} PII columns detected "
                             f"and {changed_cells} cells masked."
                         )
+                        _clear_privacy_scan_error()
+                        status.update(label="Privacy scan complete!", state="complete", expanded=False)
+                        st.toast(
+                            f"Privacy scan complete: {len(findings)} PII columns detected "
+                            f"and {changed_cells} cells masked."
+                        )
                         st.rerun()
                     else:
-                        st.error(tr.error_message or "Privacy masking returned no output.")
+                        error_message = tr.error_message or "Privacy masking returned no output."
+                        status.update(label="Privacy scan failed", state="error", expanded=False)
+                        st.session_state["privacy_scan_error"] = error_message
+                        st.session_state["privacy_scan_error_fingerprint"] = current_fingerprint
+                        st.session_state["privacy_scan_error_strategy"] = mode
+                        st.error(error_message)
                 except Exception as exc:
-                    st.error(f"Privacy scan failed: {exc}")
+                    error_message = f"Privacy scan failed: {exc}"
+                    status.update(label="Privacy scan failed", state="error", expanded=False)
+                    st.session_state["privacy_scan_error"] = error_message
+                    st.session_state["privacy_scan_error_fingerprint"] = current_fingerprint
+                    st.session_state["privacy_scan_error_strategy"] = mode
+                    st.error(error_message)
 
     # ── Side-by-Side Preview ──────────────────────────────────────────────────
     if sanitized_df is not None and all_sensitive:
@@ -313,12 +364,13 @@ def render_privacy_tab(
                     title="Original PII Values",
                     objective="Verify which source fields were flagged before masking. This view can expose raw identifiers.",
                     methodology=(
-                        "Inspect the first 20 rows of up to six detected fields in `v0_raw`. "
+                        "Inspect the first 1,000 rows of up to six detected fields in `v0_raw`. "
                         "Match the row index and field name in Sanitized; do not share this raw preview."
                     ),
                     deliverable="An unmodified reference sample for checking the masking result.",
                 )
-                st.dataframe(df[preview_cols].head(20), width="stretch", hide_index=False)
+                st.dataframe(df[preview_cols].head(1000), width="stretch", hide_index=False)
+                st.caption(f"Showing first 1,000 of {len(df):,} rows.")
             with after_tab:
                 render_tab_guidance_header(
                     title="Sanitized PII Values",
@@ -329,10 +381,12 @@ def render_privacy_tab(
                     ),
                     deliverable="A masked sample for review, not proof that every sensitive field was detected.",
                 )
-                st.dataframe(sanitized_df[preview_cols].head(20), width="stretch", hide_index=False)
+                st.dataframe(sanitized_df[preview_cols].head(1000), width="stretch", hide_index=False)
+                st.caption(f"Showing first 1,000 of {len(sanitized_df):,} rows.")
     elif sanitized_df is not None:
         st.markdown(section_header("✅ Sanitized Dataset Preview"), unsafe_allow_html=True)
-        st.dataframe(sanitized_df.head(20), width="stretch", hide_index=False)
+        st.dataframe(sanitized_df.head(1000), width="stretch", hide_index=False)
+        st.caption(f"Showing first 1,000 of {len(sanitized_df):,} rows.")
 
     # ── Audit Log ─────────────────────────────────────────────────────────────
     if transform_result and transform_result.audit_log:

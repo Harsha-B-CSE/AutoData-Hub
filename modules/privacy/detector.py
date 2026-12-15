@@ -14,10 +14,23 @@ from dataclasses import dataclass, field
 from enum import Enum
 import ipaddress
 import re
+import warnings
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
+
+PII_SAMPLE_SIZE = 10_000
+SAMPLE_SIZE = PII_SAMPLE_SIZE
+
+
+def _as_object_series(series: pd.Series) -> pd.Series:
+    """Return an object-dtype working copy for categorical columns (preserving NaNs)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        if isinstance(series.dtype, pd.CategoricalDtype) or pd.api.types.is_categorical_dtype(series):
+            return series.astype("object")
+    return series
 
 
 class PIIType(str, Enum):
@@ -171,11 +184,12 @@ class PIIDetector:
     header classification and ID false-positive mitigation safeguards.
     
     Uses two-phase detection for large datasets:
-    1. Sample-verified scan on deterministic 5000-row sample
+    1. Sample-verified scan on deterministic 10000-row sample
     2. Full vectorized masking only on confirmed PII columns
     """
 
-    PII_SAMPLE_SIZE = 5000
+    PII_SAMPLE_SIZE = 10_000
+    SAMPLE_SIZE = PII_SAMPLE_SIZE
 
     def __init__(
         self,
@@ -205,18 +219,17 @@ class PIIDetector:
             Detection details if PII is identified, else None.
         """
         col_name = str(series.name).strip()
+        was_numeric = pd.api.types.is_numeric_dtype(series)
+        series = _as_object_series(series)
         non_null = series.dropna()
 
         if len(non_null) == 0:
             return None
 
-        # Use deterministic sample for PII detection (5000 rows max)
+        # Use deterministic sample for PII detection (10000 rows max)
         sample_size = min(self.PII_SAMPLE_SIZE, len(non_null))
         if sample_size < len(non_null):
-            # Deterministic sampling using hash of column name + index
-            rng = np.random.RandomState(hash(col_name) % 2**32)
-            sample_indices = rng.choice(len(non_null), size=sample_size, replace=False)
-            sample = non_null.iloc[sample_indices].astype(str)
+            sample = non_null.sample(n=sample_size, random_state=42).astype(str)
         else:
             sample = non_null.astype(str)
 
@@ -227,7 +240,7 @@ class PIIDetector:
         is_surrogate_id = self._is_surrogate_id_header(col_name)
 
         # 3. Value-level Regex Scanners on sample
-        if pd.api.types.is_numeric_dtype(series) and header_match_type is None:
+        if was_numeric and header_match_type is None:
             regex_results = None
         else:
             regex_results = self._scan_regex_patterns(
@@ -276,7 +289,7 @@ class PIIDetector:
         # Case B: Semantic Header Match (even if text regex doesn't match, e.g. names or addresses)
         if header_match_type is not None:
             # Confirm column content is reasonable for the header type (e.g. not all pure numbers for name)
-            if header_match_type == PIIType.NAME and pd.api.types.is_numeric_dtype(series):
+            if header_match_type == PIIType.NAME and was_numeric:
                 return None  # Numeric column named 'first_name' is suspect/invalid
 
             recommended_strategy = self._get_recommended_strategy(header_match_type)
@@ -318,8 +331,14 @@ class PIIDetector:
         if not df.columns.is_unique:
             raise ValueError("PII scanning requires unique column labels.")
 
+        if len(df) > self.PII_SAMPLE_SIZE:
+            df = df.sample(
+                n=min(len(df), self.PII_SAMPLE_SIZE), random_state=42
+            )
+
         for col in df.columns:
-            detection = self.detect_column(df[col])
+            col_series = _as_object_series(df[col])
+            detection = self.detect_column(col_series)
             if detection is not None:
                 results[col] = detection
 
@@ -379,6 +398,7 @@ class PIIDetector:
         is_surrogate_id: bool,
     ) -> Optional[Tuple[PIIType, float, int, List[str]]]:
         """Runs vectorized regex matching against sample records."""
+        sample = _as_object_series(sample)
         total = len(sample)
         if total == 0:
             return None

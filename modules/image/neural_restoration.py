@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
+import inspect
 import os
 import hashlib
 from functools import lru_cache
@@ -13,6 +15,17 @@ from typing import Any, Dict
 import cv2
 import numpy as np
 
+try:
+    import onnxruntime as ort
+except Exception:
+    ort = None
+
+try:
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls()
+except Exception:
+    pass
+
 from modules.image.adaptive import apply_conservative_unsharp_mask
 from modules.image.clahe_contrast import apply_clahe_contrast
 from modules.image.denoiser import apply_bilateral_denoise
@@ -22,6 +35,62 @@ from modules.image.gpu_manager import (
     get_vision_inference_session,
     move_torch_tensor_to_vision_device,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _get_vram_adaptive_onnx_config() -> Dict[str, Any]:
+    """Return VRAM-adaptive ONNX arena limits and spatial tile sizing.
+
+    Queries live free/total GPU memory via ``torch.cuda.mem_get_info()``,
+    falling back safely (free = 0) when torch or CUDA is unavailable.
+    """
+    free_bytes = 0
+    total_bytes = 0
+    try:
+        if "torch" in globals():
+            torch_module = globals()["torch"]
+        else:
+            import torch as torch_module  # type: ignore
+
+        if torch_module.cuda.is_available():
+            free, total = torch_module.cuda.mem_get_info()
+            free_bytes = int(free)
+            total_bytes = int(total)
+    except Exception:
+        free_bytes = 0
+        total_bytes = 0
+
+    arena_limit_bytes = int(max(1.5 * 1024**3, min(free_bytes * 0.70, 10.0 * 1024**3)))
+    free_gb = free_bytes / (1024**3)
+    if free_gb >= 7.0:
+        tile_size, overlap = 512, 32
+    elif free_gb >= 4.0:
+        tile_size, overlap = 384, 24
+    else:
+        tile_size, overlap = 256, 16
+
+    cuda_provider_options = {
+        "gpu_mem_limit": arena_limit_bytes,
+        "arena_extend_strategy": "kSameAsRequested",
+        "cudnn_conv_use_max_workspace": "0",
+    }
+    return {
+        "tile_size": tile_size,
+        "overlap": overlap,
+        "arena_limit_bytes": arena_limit_bytes,
+        "gpu_mem_limit": arena_limit_bytes,
+        "arena_extend_strategy": "kSameAsRequested",
+        "cudnn_conv_use_max_workspace": "0",
+        "cuda_provider_options": cuda_provider_options,
+        "provider_options": {"CUDAExecutionProvider": cuda_provider_options},
+        "providers": [("CUDAExecutionProvider", cuda_provider_options), "CPUExecutionProvider"],
+        "fallback_providers": ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        "free_bytes": free_bytes,
+        "total_bytes": total_bytes,
+        "free_gb": free_gb,
+        "vram_budget_mb": int(arena_limit_bytes / (1024**2)),
+    }
 
 
 def get_optimal_tile_size(vram_total_mb: int | None = None) -> tuple[int, int]:
@@ -247,6 +316,11 @@ def get_neural_model_status(
         provider for provider in execution_context["providers"]
         if provider != "CUDAExecutionProvider" or execution_context.get("onnx_cuda_available", True)
     ]
+    if str(execution_context.get("device", "")).lower() == "cpu":
+        providers = [
+            provider for provider in providers
+            if provider != "CUDAExecutionProvider"
+        ]
     runtime_available = bool(providers)
     onnx_cuda = "CUDAExecutionProvider" in providers
     return {
@@ -373,28 +447,41 @@ def _fallback_result(
     device: str,
     reason: str,
     started: float,
+    error_detail: str | None = None,
 ) -> Dict[str, Any]:
     fallback = _opencv_fallback(image_bgr, model_name, scale_factor)
-    return {
+    message = (
+        f"{model_name} neural inference was unavailable ({reason}). "
+        "Applied CLAHE, bilateral denoising, conservative detail enhancement, "
+        "and Lanczos scaling instead."
+    )
+    if error_detail:
+        message += f" Error: {error_detail}"
+    result: Dict[str, Any] = {
         "image_bgr": fallback,
         "status": "fallback",
         "neural_applied": False,
         "fallback_applied": True,
         "fallback_reason": reason,
-        "message": (
-            f"{model_name} neural inference was unavailable ({reason}). "
-            "Applied CLAHE, bilateral denoising, conservative detail enhancement, "
-            "and Lanczos scaling instead."
-        ),
+        "neural_fallback_reason": reason,
+        "message": message,
         "model_name": model_name,
         "scale_factor": scale_factor,
         "requested_device": device,
         "device": "cpu",
         "runtime": "opencv_fallback",
+        "engine_used": "Tier1_Image_Classical",
+        "provider_used": "OpenCV CPU",
         "providers": [],
+        "tile_size_used": None,
+        "vram_budget_mb": None,
         "model_path": str(_model_root() / MODEL_REGISTRY[model_name]["filename"]),
         "latency_ms": (time.perf_counter() - started) * 1000.0,
     }
+    if error_detail:
+        result["error_message"] = error_detail
+        result["inference_error"] = error_detail
+    return result
 
 
 class ImageMemoryError(MemoryError):
@@ -431,6 +518,7 @@ def _restore_with_session(
     image_bgr: np.ndarray,
     scale_factor: int,
     model_name: str,
+    adaptive_config: Mapping[str, Any] | None = None,
 ) -> tuple[np.ndarray, Dict[str, Any]]:
     """Run the graph and return BGR pixels plus geometry metadata.
 
@@ -448,6 +536,17 @@ def _restore_with_session(
     bgr = image_bgr[:, :, :3]
     original_height, original_width = bgr.shape[:2]
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    if adaptive_config is None:
+        adaptive_config = _get_vram_adaptive_onnx_config()
+    adaptive_tile_size = int(adaptive_config.get("tile_size", 384))
+    adaptive_overlap = int(adaptive_config.get("overlap", 32))
+    vram_budget_mb = int(
+        adaptive_config.get(
+            "vram_budget_mb",
+            int(adaptive_config.get("arena_limit_bytes", 0)) / (1024**2),
+        )
+    )
 
     def run_tile(tile_rgb: np.ndarray) -> np.ndarray:
         tile = tile_rgb.astype(input_dtype)
@@ -481,11 +580,13 @@ def _restore_with_session(
         and input_height > 0 and input_width > 0
     )
 
-    # Enforce mandatory tiling for large images (max dimension > 512) to prevent
-    # SwinIR/Real-ESRGAN attention layers from allocating multi-GB intermediate tensors.
-    force_tiling = max(original_height, original_width) > 512
-    tile_size = 384
-    overlap = 32
+    # VRAM-adaptive tiling: split whenever either dimension exceeds the
+    # adaptive tile budget so large frames never allocate full-frame
+    # attention intermediates on constrained GPUs.
+    tile_size = adaptive_tile_size
+    force_tiling = original_height > tile_size or original_width > tile_size
+    overlap = adaptive_overlap
+    tile_size_used = adaptive_tile_size
 
     if model_tiled or force_tiling:
         if model_tiled:
@@ -495,10 +596,27 @@ def _restore_with_session(
             if overlap < 0 or overlap * 2 >= min(tile_h, tile_w):
                 raise ValueError("invalid_tile_overlap")
         else:
-            # Forced tiling: use fixed tile size with Hann blending
+            # Forced tiling: adaptive tile size with Hann blending
             tile_h = tile_size
             tile_w = tile_size
-            overlap = 32
+            overlap = adaptive_overlap
+        tile_size_used = tile_h
+
+        spatial_multiple = int(MODEL_REGISTRY[model_name].get("spatial_multiple", 1)) or 1
+        tile_run_h = ((tile_h + spatial_multiple - 1) // spatial_multiple) * spatial_multiple
+        tile_run_w = ((tile_w + spatial_multiple - 1) // spatial_multiple) * spatial_multiple
+
+        def _pad_tile_to_multiple(tile: np.ndarray) -> np.ndarray:
+            pad_h = tile_run_h - tile.shape[0]
+            pad_w = tile_run_w - tile.shape[1]
+            if pad_h <= 0 and pad_w <= 0:
+                return tile
+            tile_border_mode = (
+                cv2.BORDER_REFLECT_101
+                if tile.shape[0] > 1 and tile.shape[1] > 1
+                else cv2.BORDER_REPLICATE
+            )
+            return cv2.copyMakeBorder(tile, 0, max(pad_h, 0), 0, max(pad_w, 0), tile_border_mode)
 
         padded_height = max(original_height, tile_h)
         padded_width = max(original_width, tile_w)
@@ -531,14 +649,9 @@ def _restore_with_session(
             raise ValueError("model_tile_limit")
 
         # Run first tile to determine graph scale
-        first_output = run_tile(padded_rgb[:tile_h, :tile_w])
-        if model_tiled:
-            graph_scale_y = first_output.shape[0] / tile_h
-            graph_scale_x = first_output.shape[1] / tile_w
-        else:
-            # For forced tiling, assume 1x or 4x based on model native_scale
-            expected_scale = int(MODEL_REGISTRY[model_name].get("native_scale", 1))
-            graph_scale_y = graph_scale_x = float(expected_scale)
+        first_raw_output = run_tile(_pad_tile_to_multiple(padded_rgb[:tile_h, :tile_w]))
+        graph_scale_y = first_raw_output.shape[0] / tile_run_h
+        graph_scale_x = first_raw_output.shape[1] / tile_run_w
 
         if (
             not graph_scale_x.is_integer()
@@ -547,6 +660,10 @@ def _restore_with_session(
         ):
             raise ValueError("model_output_scale")
         graph_scale = int(graph_scale_x)
+        first_output = first_raw_output[
+            :tile_h * graph_scale, :tile_w * graph_scale
+        ]
+        del first_raw_output
         output_height = padded_rgb.shape[0] * graph_scale
         output_width = padded_rgb.shape[1] * graph_scale
         _check_raster_budget(
@@ -566,11 +683,14 @@ def _restore_with_session(
                     y1:y1 + tile_h,
                     x1:x1 + tile_w,
                 ]
-                tile_output = (
-                    first_output
-                    if row_index == 0 and column_index == 0
-                    else run_tile(tile)
-                )
+                if row_index == 0 and column_index == 0:
+                    tile_output = first_output
+                else:
+                    raw_tile_output = run_tile(_pad_tile_to_multiple(tile))
+                    tile_output = raw_tile_output[
+                        :tile_h * graph_scale, :tile_w * graph_scale
+                    ]
+                    del raw_tile_output
                 oy1 = y1 * graph_scale
                 ox1 = x1 * graph_scale
                 mask_key = tile_output.shape[:2]
@@ -674,6 +794,10 @@ def _restore_with_session(
         "tiled": model_tiled or force_tiling,
         "tile_overlap": overlap,
         "tile_blending": "hann_2d",
+        "tile_size_used": tile_size_used,
+        "tile_size": tile_size_used,
+        "vram_budget_mb": vram_budget_mb,
+        "arena_limit_bytes": int(adaptive_config.get("arena_limit_bytes", 0)),
     }
 
 
@@ -827,12 +951,15 @@ def run_neural_restoration(
                         "neural_applied": True,
                         "fallback_applied": False,
                         "fallback_reason": None,
+                        "neural_fallback_reason": None,
                         "message": f"Applied {model_name} using PyTorch ({config['pytorch_filename']}, FP16 CUDA).",
                         "model_name": model_name,
                         "scale_factor": scale_factor,
                         "requested_device": device,
                         "device": "cuda",
                         "runtime": "pytorch",
+                        "engine_used": "SOTA_Neural_Image",
+                        "provider_used": "PyTorch CUDA",
                         "providers": [],
                         "provider_fallback": False,
                         "device_name": model_status["device_name"],
@@ -841,7 +968,13 @@ def run_neural_restoration(
                         "model_path": str(pt_path),
                         "latency_ms": (time.perf_counter() - started) * 1000.0,
                     }
-                except (RuntimeError, MemoryError) as exc:
+                except Exception as exc:
+                    logger.warning(
+                        "%s PyTorch inference failed, falling back to OpenCV: %s: %s",
+                        model_name,
+                        type(exc).__name__,
+                        exc,
+                    )
                     if "out of memory" in str(exc).lower() or isinstance(exc, MemoryError):
                         if strict_neural:
                             raise RuntimeError(f"{model_name} PyTorch inference OOM: {exc}") from exc
@@ -852,8 +985,20 @@ def run_neural_restoration(
                             device,
                             "out_of_memory",
                             started,
+                            error_detail=str(exc),
                         )
-                    raise
+                    neural_fallback_reason = (
+                        f"pytorch_checkpoint_unsupported:{type(exc).__name__}"
+                    )
+                    return _fallback_result(
+                        image_bgr,
+                        model_name,
+                        scale_factor,
+                        device,
+                        neural_fallback_reason,
+                        started,
+                        error_detail=str(exc),
+                    )
         return _fallback_result(
             image_bgr,
             model_name,
@@ -888,47 +1033,42 @@ def run_neural_restoration(
             started,
         )
 
+    session = None
+    active_providers = list(providers)
+    adaptive_config = _get_vram_adaptive_onnx_config()
+
+    def _supports_adaptive_provider_options() -> bool:
+        try:
+            return "provider_options" in inspect.signature(
+                get_vision_inference_session
+            ).parameters
+        except (TypeError, ValueError):
+            return False
+
     try:
+        session_kwargs: Dict[str, Any] = {}
+        if "CUDAExecutionProvider" in providers and _supports_adaptive_provider_options():
+            session_kwargs["provider_options"] = {
+                "CUDAExecutionProvider": adaptive_config["cuda_provider_options"]
+            }
         session = get_vision_inference_session(
             model_path,
             providers,
             external_data=MODEL_REGISTRY[model_name].get("external_data"),
+            **session_kwargs,
         )
         restored_bgr, geometry = _restore_with_session(
-            session, image_bgr, scale_factor, model_name
+            session, image_bgr, scale_factor, model_name, adaptive_config=adaptive_config
         )
-        # ORT can change providers during session creation or on the first run.
-        actual_providers = list(session.get_providers())
-        primary_provider = actual_providers[0] if actual_providers else "unavailable"
-        actual_device = "cuda" if primary_provider == "CUDAExecutionProvider" else "cpu"
-        provider_fallback = device == "cuda" and actual_device == "cpu"
-        message = f"Applied {model_name} using ONNX Runtime ({primary_provider})."
-        if provider_fallback:
-            message += " CUDA was requested; ONNX used CPU instead."
-        return {
-            "image_bgr": restored_bgr,
-            "status": "success",
-            "neural_applied": True,
-            "fallback_applied": False,
-            "fallback_reason": None,
-            "message": message,
-            "model_name": model_name,
-            "scale_factor": scale_factor,
-            "requested_device": device,
-            "device": actual_device,
-            "runtime": "onnxruntime",
-            "providers": actual_providers,
-            "provider_fallback": provider_fallback,
-            "device_name": model_status["device_name"] if actual_device == "cuda" else "CPU Host",
-            "execution_provider": primary_provider,
-            **geometry,
-            "model_path": str(model_path),
-            "latency_ms": (time.perf_counter() - started) * 1000.0,
-        }
     except ImageMemoryError:
-        # A deliberate budget refusal must not trigger another large allocation.
         raise
     except MemoryError as exc:
+        logger.warning(
+            "%s ONNX inference failed: %s: %s",
+            model_name,
+            type(exc).__name__,
+            exc,
+        )
         if strict_neural:
             raise RuntimeError(f"{model_name} ONNX inference OOM: {exc}") from exc
         return _fallback_result(
@@ -938,15 +1078,134 @@ def run_neural_restoration(
             device,
             "out_of_memory",
             started,
+            error_detail=str(exc),
         )
     except Exception as exc:
-        if strict_neural:
-            raise RuntimeError(f"{model_name} inference failed: {type(exc).__name__}: {exc}") from exc
-        return _fallback_result(
-            image_bgr,
+        logger.warning(
+            "%s ONNX inference failed: %s: %s",
             model_name,
-            scale_factor,
-            device,
-            f"inference_error:{type(exc).__name__}",
-            started,
+            type(exc).__name__,
+            exc,
         )
+        session_providers: list[str] = []
+        if session is not None:
+            try:
+                session_providers = [str(p) for p in session.get_providers()]
+            except Exception:
+                session_providers = []
+        cuda_active = "CUDAExecutionProvider" in session_providers or (
+            not session_providers
+            and ("CUDAExecutionProvider" in providers or device == "cuda")
+        )
+        if not cuda_active:
+            if strict_neural:
+                raise RuntimeError(f"{model_name} inference failed: {type(exc).__name__}: {exc}") from exc
+            return _fallback_result(
+                image_bgr,
+                model_name,
+                scale_factor,
+                device,
+                f"inference_error:{type(exc).__name__}",
+                started,
+                error_detail=str(exc),
+            )
+        try:
+            try:
+                session = get_vision_inference_session(
+                    model_path,
+                    ["CPUExecutionProvider"],
+                    external_data=MODEL_REGISTRY[model_name].get("external_data"),
+                )
+            except Exception as create_exc:
+                logger.warning(
+                    "%s CPU ONNX session creation failed, retrying with ort.InferenceSession: %s: %s",
+                    model_name,
+                    type(create_exc).__name__,
+                    create_exc,
+                )
+                import onnxruntime as ort
+
+                session = ort.InferenceSession(
+                    str(model_path), providers=["CPUExecutionProvider"]
+                )
+            active_providers = ["CPUExecutionProvider"]
+            restored_bgr, geometry = _restore_with_session(
+                session, image_bgr, scale_factor, model_name, adaptive_config=adaptive_config
+            )
+        except ImageMemoryError:
+            raise
+        except MemoryError as cpu_exc:
+            logger.warning(
+                "%s ONNX CPU retry failed: %s: %s",
+                model_name,
+                type(cpu_exc).__name__,
+                cpu_exc,
+            )
+            if strict_neural:
+                raise RuntimeError(f"{model_name} ONNX inference OOM: {cpu_exc}") from cpu_exc
+            return _fallback_result(
+                image_bgr,
+                model_name,
+                scale_factor,
+                device,
+                "out_of_memory",
+                started,
+                error_detail=str(cpu_exc),
+            )
+        except Exception as cpu_exc:
+            logger.warning(
+                "%s ONNX CPU retry failed: %s: %s",
+                model_name,
+                type(cpu_exc).__name__,
+                cpu_exc,
+            )
+            if strict_neural:
+                raise RuntimeError(f"{model_name} inference failed: {type(cpu_exc).__name__}: {cpu_exc}") from cpu_exc
+            return _fallback_result(
+                image_bgr,
+                model_name,
+                scale_factor,
+                device,
+                f"inference_error:{type(cpu_exc).__name__}",
+                started,
+                error_detail=str(cpu_exc),
+            )
+
+    try:
+        actual_providers = [str(p) for p in session.get_providers()]
+    except Exception:
+        actual_providers = []
+    if not actual_providers:
+        actual_providers = list(active_providers)
+    primary_provider = actual_providers[0] if actual_providers else "unavailable"
+    actual_device = "cuda" if primary_provider == "CUDAExecutionProvider" else "cpu"
+    provider_fallback = device == "cuda" and actual_device == "cpu"
+    message = f"Applied {model_name} using ONNX Runtime ({primary_provider})."
+    if provider_fallback:
+        message += " CUDA was requested; ONNX used CPU instead."
+    return {
+        "image_bgr": restored_bgr,
+        "status": "success",
+        "neural_applied": True,
+        "fallback_applied": False,
+        "fallback_reason": None,
+        "neural_fallback_reason": None,
+        "message": message,
+        "model_name": model_name,
+        "scale_factor": scale_factor,
+        "requested_device": device,
+        "device": actual_device,
+        "runtime": "onnxruntime",
+        "engine_used": "SOTA_Neural_Image",
+        "provider_used": primary_provider,
+        "providers": actual_providers,
+        "provider_fallback": provider_fallback,
+        "device_name": model_status["device_name"] if actual_device == "cuda" else "CPU Host",
+        "execution_provider": primary_provider,
+        **geometry,
+        "tile_size_used": geometry.get("tile_size_used", adaptive_config["tile_size"]),
+        "vram_budget_mb": geometry.get("vram_budget_mb", adaptive_config["vram_budget_mb"]),
+        "arena_limit_bytes": geometry.get("arena_limit_bytes", adaptive_config["arena_limit_bytes"]),
+        "model_path": str(model_path),
+        "latency_ms": (time.perf_counter() - started) * 1000.0,
+    }

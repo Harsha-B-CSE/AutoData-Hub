@@ -16,6 +16,7 @@ from enum import Enum
 import hashlib
 import re
 import secrets
+import warnings
 from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -63,6 +64,15 @@ class PIIMasker:
     Anonymization) on identified PII columns.
     """
 
+    @staticmethod
+    def _as_object_series(series: pd.Series) -> pd.Series:
+        """Return an object-dtype working copy for categorical columns (preserving NaNs)."""
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            if isinstance(series.dtype, pd.CategoricalDtype) or pd.api.types.is_categorical_dtype(series):
+                return series.astype("object")
+        return series
+
     def __init__(self, session_salt: Optional[str] = None, salt: Optional[str] = None, **kwargs):
         # Support session_salt, salt, or any extraneous init kwargs seamlessly
         self.session_salt = session_salt or salt or secrets.token_hex(16)
@@ -79,7 +89,7 @@ class PIIMasker:
         exact, reproducible Pandas transformation code string.
         """
         name = series.name if col_name is None else col_name
-        s_copy = series.copy()
+        s_copy = self._as_object_series(series.copy())
 
         if strategy == MaskingStrategy.HASH:
             return self._apply_hashing(s_copy, name, pii_type)
@@ -175,7 +185,7 @@ class PIIMasker:
                     for index in detection.details.get("matched_indices", [])
                     if index in clean_df.index
                 ]
-                original_column = clean_df[col].copy()
+                original_column = self._as_object_series(clean_df[col].copy())
                 selected_mask = clean_df.index.isin(matched_indices)
                 masked_series = original_column.where(~selected_mask, masked_series)
                 column_ref = repr(col)
@@ -191,7 +201,7 @@ class PIIMasker:
             # Assign to clean copy (non-mutating)
             clean_df[col] = masked_series
 
-            original_series = df[col]
+            original_series = self._as_object_series(df[col])
             unchanged = original_series.eq(masked_series) | (
                 original_series.isna() & masked_series.isna()
             )
@@ -344,7 +354,7 @@ class PIIMasker:
         col_name: Any,
     ) -> Tuple[pd.Series, str]:
         """Apply composite, fail-closed redaction to every detected value."""
-        source = series.copy()
+        source = self._as_object_series(series.copy())
         masked = source.astype(str)
         for pattern, replacement in _REDACTION_RULES:
             masked = masked.str.replace(pattern, replacement, regex=True)
@@ -401,7 +411,7 @@ class PIIMasker:
             s = f"{canonical}{salt}"
             return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
-        masked = series.map(hash_val)
+        masked = self._as_object_series(series).map(hash_val)
         column_ref = repr(col_name)
         canonical_expression = (
             "pd.to_datetime(x).isoformat()"
@@ -436,7 +446,7 @@ class PIIMasker:
             prefix = "DOB"
 
         suffix = "@anonymized.local" if pii_type == PIIType.EMAIL else ""
-        codes = pd.factorize(series, sort=False)[0]
+        codes = pd.factorize(self._as_object_series(series), sort=False)[0]
         masked = pd.Series(
             [
                 f"{prefix}_{int(code) + 1:04d}{suffix}" if code >= 0 else np.nan

@@ -413,7 +413,7 @@ def _render_winsor_preflight(config_signature: tuple) -> None:
         return
 
     st.markdown(section_header("⚖️ Winsorization Pre-flight Impact"), unsafe_allow_html=True)
-    st.dataframe(pending["impact_table"], width="stretch", hide_index=True)
+    st.dataframe(pending["impact_table"].head(1000), width="stretch", hide_index=True)
     selection_key = f"anomaly_winsor_columns_{pending['id']}"
     selected_columns = st.multiselect(
         "Select Columns to Winsorize",
@@ -722,13 +722,13 @@ def _render_detector_disagreement(module_result) -> None:
             "Share": f"{int(consensus.get('three_models', 0)) / n_rows * 100:.2f}%",
         },
     ])
-    st.dataframe(consensus_table, width="stretch", hide_index=True)
+    st.dataframe(consensus_table.head(1000), width="stretch", hide_index=True)
 
     artifacts = module_result.artifacts or {}
     disagreement = artifacts.get("detector_disagreement_matrix")
     if isinstance(disagreement, pd.DataFrame) and not disagreement.empty:
         st.caption("Pairwise row-count disagreement matrix (symmetric XOR counts).")
-        st.dataframe(disagreement, width="stretch")
+        st.dataframe(disagreement.head(1000), width="stretch")
 
 
 def _render_anomaly_table(df: pd.DataFrame) -> None:
@@ -770,9 +770,9 @@ def _render_anomaly_table(df: pd.DataFrame) -> None:
     if "anomaly_score_ensemble" in table.columns:
         table = table.sort_values("anomaly_score_ensemble", ascending=False)
 
-    preview = table.head(500)
+    preview = table.head(1000)
     st.dataframe(
-        preview,
+        preview.head(1000),
         width="stretch",
         height=300,
     )

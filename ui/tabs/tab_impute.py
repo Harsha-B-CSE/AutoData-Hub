@@ -303,7 +303,7 @@ def _render_benchmark_results(bench_data: dict, df: pd.DataFrame) -> None:
 
     if rec_rows:
         rec_df = pd.DataFrame(rec_rows)
-        st.dataframe(rec_df, width="stretch", hide_index=True)
+        st.dataframe(rec_df.head(1000), width="stretch", hide_index=True)
 
 
 def _render_imputation_preview(
@@ -337,8 +337,8 @@ def _render_imputation_preview(
             ),
             deliverable="A read-only baseline sample; a column can have missing values outside these rows.",
         )
-        before_preview = original_df[preview_cols].head(500)
-        st.dataframe(before_preview, width="stretch", hide_index=False)
+        before_preview = original_df[preview_cols].head(1000)
+        st.dataframe(before_preview.head(1000), width="stretch", hide_index=False)
         st.caption(
             f"Showing {len(before_preview):,} of {len(original_df):,} rows. "
             "Downloads export the full dataset."
@@ -354,8 +354,8 @@ def _render_imputation_preview(
             ),
             deliverable="A sample of `v2_imputed` to inspect before anomaly detection; filled cells are estimates, not observations.",
         )
-        after_preview = imputed_df[preview_cols].head(500)
-        st.dataframe(after_preview, width="stretch", hide_index=False)
+        after_preview = imputed_df[preview_cols].head(1000)
+        st.dataframe(after_preview.head(1000), width="stretch", hide_index=False)
         st.caption(
             f"Showing {len(after_preview):,} of {len(imputed_df):,} rows. "
             "Downloads export the full dataset."
@@ -385,7 +385,7 @@ def _render_imputation_preview(
                 })
 
         if summary_rows:
-            st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+            st.dataframe(pd.DataFrame(summary_rows).head(1000), width="stretch", hide_index=True)
 
     # Show audit log
     if transform_result and transform_result.audit_log:
@@ -452,7 +452,7 @@ def _render_distribution_fidelity_and_lineage(
                 }
                 for column, detail in per_column.items()
             ]
-            st.dataframe(pd.DataFrame(detail_rows), width="stretch", hide_index=True)
+            st.dataframe(pd.DataFrame(detail_rows).head(1000), width="stretch", hide_index=True)
 
         try:
             from core.lineage import PipelineManifest
@@ -797,8 +797,8 @@ def render_impute_tab(
     source_version = _resolve_imputation_source_version(st.session_state)
     missing_df = _cached_missingness_summary(_dataset_fingerprint(df), source_version)
 
-    missing_preview = missing_df.head(500)
-    st.dataframe(missing_preview, width="stretch", hide_index=True)
+    missing_preview = missing_df.head(1000)
+    st.dataframe(missing_preview.head(1000), width="stretch", hide_index=True)
     st.caption(
         f"Showing {len(missing_preview):,} of {len(missing_df):,} columns. "
         "Downloads export the full dataset."

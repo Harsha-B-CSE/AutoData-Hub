@@ -88,6 +88,55 @@ def _prioritize_providers(providers: Any) -> tuple[str, ...]:
     return tuple(sorted(unique, key=lambda name: _PROVIDER_PRIORITY.get(name, 99)))
 
 
+def _freeze_provider_options(provider_options: Any, providers: Any) -> Any:
+    """Convert provider options to a hashable cache key (or None)."""
+    if provider_options is None:
+        return None
+    if isinstance(provider_options, Mapping):
+        items = [(str(name), dict(opts or {})) for name, opts in provider_options.items()]
+    else:
+        items = [
+            (str(name), dict(opts or {}))
+            for name, opts in zip(providers, provider_options)
+        ]
+    frozen = []
+    for provider, opts in items:
+        entries = []
+        for key, value in sorted(opts.items(), key=lambda item: str(item[0])):
+            try:
+                hash(value)
+                entries.append((str(key), type(value).__name__, value))
+            except TypeError:
+                entries.append((str(key), "repr", repr(value)))
+        frozen.append((provider, tuple(entries)))
+    return tuple(sorted(frozen))
+
+
+def _thaw_provider_options(provider_options: Any) -> Dict[str, Dict[str, Any]]:
+    """Rebuild a provider->options mapping from caller input or a frozen key."""
+    if provider_options is None:
+        return {}
+    if (
+        isinstance(provider_options, tuple)
+        and provider_options
+        and isinstance(provider_options[0], tuple)
+        and len(provider_options[0]) == 2
+        and isinstance(provider_options[0][1], tuple)
+    ):
+        return {
+            str(provider): {
+                str(key): value for key, _type_name, value in entries
+            }
+            for provider, entries in provider_options
+        }
+    if isinstance(provider_options, Mapping):
+        return {
+            str(name): dict(opts or {})
+            for name, opts in provider_options.items()
+        }
+    return {}
+
+
 def _force_ort_preload() -> bool:
     return os.getenv("AUTODATA_ORT_PRELOAD_DLLS", "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -226,6 +275,7 @@ def get_vision_execution_context() -> Dict[str, Any]:
 def _create_onnx_session(
     model_path: str,
     providers: tuple[str, ...],
+    provider_options: Any = None,
 ) -> Any:
     import onnxruntime as ort  # type: ignore
 
@@ -243,29 +293,63 @@ def _create_onnx_session(
     except Exception:
         pass
     # CUDA provider options to cap arena growth and prevent BFCArena OOM
-    cuda_options = {
+    default_cuda_options = {
         "arena_extend_strategy": "kSameAsRequested",
         "gpu_mem_limit": 2_500_000_000,  # ~2.5 GB limit
         "cudnn_conv_algo_search": "EXHAUSTIVE",
         "do_copy_in_default_stream": True,
     }
+    supplied_options = _thaw_provider_options(provider_options)
+    has_supplied_options = bool(supplied_options)
+    if isinstance(provider_options, (list, tuple)) and not isinstance(
+        provider_options, tuple
+    ):
+        supplied_options = {
+            str(name): dict(opts or {})
+            for name, opts in zip(providers, provider_options)
+        }
+        has_supplied_options = bool(supplied_options)
     # Build provider_options paired with providers so lengths always match.
-    provider_options = [
-        cuda_options if provider == "CUDAExecutionProvider" else {}
-        for provider in providers
-    ]
+    if has_supplied_options:
+        provider_options_aligned = [
+            dict(supplied_options.get(provider, {})) for provider in providers
+        ]
+    else:
+        provider_options_aligned = [
+            default_cuda_options if provider == "CUDAExecutionProvider" else {}
+            for provider in providers
+        ]
     try:
         return ort.InferenceSession(
             model_path,
             sess_options=options,
             providers=list(providers),
-            provider_options=provider_options,
+            provider_options=provider_options_aligned,
         )
     except TypeError:
         return ort.InferenceSession(
             str(model_path), sess_options=options, providers=list(providers)
         )
-    except Exception:
+    except Exception as exc:
+        option_rejection = any(
+            marker in str(exc).lower()
+            for marker in (
+                "provider option",
+                "provider_options",
+                "gpu_mem_limit",
+                "arena_extend",
+                "cudnn",
+                "invalid option",
+                "unknown option",
+            )
+        )
+        if has_supplied_options and option_rejection:
+            try:
+                return ort.InferenceSession(
+                    str(model_path), sess_options=options, providers=list(providers)
+                )
+            except Exception:
+                pass
         if not {"CUDAExecutionProvider", "CPUExecutionProvider"}.issubset(providers):
             raise
         # Some ORT builds raise at CUDA initialization rather than falling back.
@@ -280,10 +364,11 @@ def _cached_onnx_session(
     model_path: str,
     file_versions: tuple[tuple[str, int, int], ...],
     providers: tuple[str, ...],
+    provider_options_key: Any = None,
 ) -> Any:
     """Cache ONNX InferenceSession instances to prevent WDDM context thrashing."""
     del file_versions
-    return _create_onnx_session(model_path, providers)
+    return _create_onnx_session(model_path, providers, provider_options_key)
 
 
 def get_vision_inference_session(
@@ -291,6 +376,7 @@ def get_vision_inference_session(
     providers: list[str] | tuple[str, ...],
     *,
     external_data: str | os.PathLike[str] | None = None,
+    provider_options: Any = None,
 ) -> Any:
     """Reuse a session until its provider order, graph, or external weights change."""
     resolved = Path(model_path).resolve()
@@ -303,7 +389,8 @@ def get_vision_inference_session(
     for path in files:
         stat = path.stat()
         versions.append((str(path), stat.st_mtime_ns, stat.st_size))
-    return _cached_onnx_session(str(resolved), tuple(versions), provider_tuple)
+    frozen_options = _freeze_provider_options(provider_options, provider_tuple)
+    return _cached_onnx_session(str(resolved), tuple(versions), provider_tuple, frozen_options)
 
 
 def vision_autocast_context(

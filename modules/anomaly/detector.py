@@ -59,6 +59,9 @@ from modules.anomaly.calibrator import (
 # OpenMP-threaded HistGradientBoosting estimators elsewhere keep their defaults.
 _N_JOBS = 1 if sys.platform == "win32" else -1
 
+MAX_FIT_ROWS = 15_000
+max_fit_rows = MAX_FIT_ROWS
+
 
 # ---------------------------------------------------------------------------
 # Enums & Frozen Config Dataclasses
@@ -113,10 +116,10 @@ class AnomalyConfig:
 
     # Chunked scoring for large datasets
     CHUNK_SIZE = 100000
-    MAX_FIT_ROWS = 50000
+    MAX_FIT_ROWS = 15000
     # Bounded (novelty) fitting for quadratically-scaling detectors on large tables
-    MAX_LOF_FIT_ROWS = 2000
-    MAX_SVM_FIT_ROWS = 5000
+    MAX_LOF_FIT_ROWS = 15000
+    MAX_SVM_FIT_ROWS = 15000
     SCORE_CHUNK_SIZE = 20000
 
     def __post_init__(self) -> None:

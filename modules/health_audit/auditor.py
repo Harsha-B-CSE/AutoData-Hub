@@ -63,6 +63,7 @@ DEFAULT_WEIGHT_DUPLICATES = 0.20
 DEFAULT_WEIGHT_OUTLIERS = 0.25
 DEFAULT_WEIGHT_TYPE_ERRORS = 0.20
 EPSILON = 1e-9
+STATS_SAMPLE_SIZE = 10_000
 
 
 # Cache for column stats keyed by dataset version hash
@@ -164,7 +165,15 @@ class DataHealthAuditor:
             type_error_count = cached_stats["type_error_count"]
             type_error_ratio = cached_stats["type_error_ratio"]
             col_type_errors = cached_stats["col_type_errors"]
+            stats_sample_size = int(cached_stats.get("stats_sample_size", row_count))
+            sample_df = df
         else:
+            sample_df = (
+                df.sample(n=min(len(df), STATS_SAMPLE_SIZE), random_state=42)
+                if len(df) > STATS_SAMPLE_SIZE
+                else df
+            )
+            stats_sample_size = int(len(sample_df))
             # 1. Missingness Profiling (Vectorized)
             missing_count, missing_ratio, col_missing = self._calculate_missingness(df, total_cells)
             
@@ -172,7 +181,7 @@ class DataHealthAuditor:
             duplicate_count, duplicate_ratio = self._calculate_duplicates(df, row_count)
             
             # 3. Univariate IQR Outlier Detection (Vectorized)
-            outlier_count, outlier_ratio, col_outliers, zero_var_cols = self._calculate_outliers(df)
+            outlier_count, outlier_ratio, col_outliers, zero_var_cols = self._calculate_outliers(df, sample_df=sample_df)
             
             # 4. Type Error & Mismatch Profiling (Vectorized)
             type_error_count, type_error_ratio, col_type_errors = self._calculate_type_errors(df, total_cells)
@@ -191,6 +200,7 @@ class DataHealthAuditor:
                 "type_error_count": type_error_count,
                 "type_error_ratio": type_error_ratio,
                 "col_type_errors": col_type_errors,
+                "stats_sample_size": stats_sample_size,
             }
             # Limit cache size to prevent memory growth
             if len(_COLUMN_STATS_CACHE) > 100:
@@ -239,6 +249,7 @@ class DataHealthAuditor:
             quality_score=quality_score,
             grade=grade,
             column_breakdown=column_breakdown,
+            sample_df=sample_df if stats_sample_size != row_count else df,
         )
 
         metrics: Dict[str, Any] = {
@@ -262,6 +273,7 @@ class DataHealthAuditor:
             "type_error_pct": type_error_pct,
             "zero_variance_columns": zero_var_cols,
             "all_null_columns": all_null_columns,
+            "stats_sample_size": stats_sample_size,
             "columns": column_breakdown,
         }
 
@@ -315,6 +327,7 @@ class DataHealthAuditor:
     def _calculate_outliers(
         self,
         df: pd.DataFrame,
+        sample_df: Optional[pd.DataFrame] = None,
     ) -> Tuple[int, float, Dict[str, Dict[str, Any]], List[str]]:
         """
         Calculates baseline univariate outlier bounds using Interquartile Range (IQR):
@@ -328,7 +341,7 @@ class DataHealthAuditor:
         zero_var_cols: List[str] = []
 
         for col in df.columns:
-            series = df[col]
+            series = sample_df[col] if sample_df is not None else df[col]
             # Inspect numeric columns (excluding booleans)
             if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
                 non_null = series.dropna()
@@ -522,6 +535,7 @@ class DataHealthAuditor:
         quality_score: float,
         grade: str,
         column_breakdown: Dict[str, Dict[str, Any]],
+        sample_df: Optional[pd.DataFrame] = None,
     ) -> Dict[str, Any]:
         """
         Generates dark-themed Plotly visualization dictionaries (template="plotly_dark").
@@ -535,7 +549,7 @@ class DataHealthAuditor:
         artifacts["quality_gauge"] = self._create_quality_gauge(quality_score, grade)
 
         # 3. Feature Distribution Histograms (Top numeric and categorical features)
-        artifacts["feature_distributions"] = self._create_feature_distributions(df)
+        artifacts["feature_distributions"] = self._create_feature_distributions(sample_df if sample_df is not None else df)
 
         return artifacts
 
@@ -695,6 +709,7 @@ class DataHealthAuditor:
                 "type_error_pct": 0.0,
                 "zero_variance_columns": [],
                 "all_null_columns": [],
+                "stats_sample_size": 0,
                 "columns": {},
             },
             issues=["Dataset is empty (0 rows or 0 columns)."],

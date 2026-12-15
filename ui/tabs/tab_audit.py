@@ -240,10 +240,13 @@ def render_audit_tab(df: pd.DataFrame, module_result=None) -> None:
     }).sort_values("Null %", ascending=False).reset_index(drop=True)
 
     st.dataframe(
-        profile_df,
+        profile_df.head(1000),
         width="stretch",
         height=min(400, 35 * len(profile_df) + 38),
         hide_index=True,
+    )
+    st.caption(
+        f"Showing first 1,000 of {len(df):,} rows ({len(profile_df):,} columns)."
     )
 
     # ── Feature Distribution Charts ──────────────────────────────────────────

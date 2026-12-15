@@ -2,6 +2,8 @@
 
 from modules.imputation.categorical_imputer import CategoricalClassifierImputer
 from modules.imputation.imputer import (
+    MAX_FIT_ROWS,
+    MAX_KNN_ROWS,
     BenchmarkResult,
     ImputationStrategy,
     MissingValueImputer,
@@ -13,6 +15,8 @@ from modules.imputation.imputer import (
 ImputationEngine = MissingValueImputer
 
 __all__ = [
+    "MAX_FIT_ROWS",
+    "MAX_KNN_ROWS",
     "BenchmarkResult",
     "CategoricalClassifierImputer",
     "ImputationEngine",

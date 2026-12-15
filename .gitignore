@@ -66,8 +66,10 @@ output/
 *.sqlite-journal
 
 # Optional neural image-restoration weights (provision separately)
-/models/image_restoration/
-/storage/models/voice/checkpoints/
+/models/image_restoration/*.onnx
+/models/image_restoration/*.pt
+/models/image_restoration/*.data
+/storage/models/
 *.onnx
 *.pth
 *.pt
