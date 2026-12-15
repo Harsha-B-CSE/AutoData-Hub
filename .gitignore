@@ -92,6 +92,13 @@ output/
 *.prof
 *.lprof
 
+# Test artifacts
+collected.txt
+pytest_failures.txt
+
+# Version storage artifacts
+storage/versions/
+
 # Logs and temporary files
 *.log
 *.tmp

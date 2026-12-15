@@ -55,13 +55,17 @@ def test_detect_gpu_vram_gb_zero_when_cuda_unavailable(monkeypatch):
 
     import sys
 
+    previous_torch = sys.modules.get("torch")
     sys.modules["torch"] = _FakeTorch()
     try:
         vram_gb, source = detect_gpu_vram_gb()
         assert vram_gb == 0.0
         assert source == "cuda_unavailable"
     finally:
-        del sys.modules["torch"]
+        if previous_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = previous_torch
 
 
 # --- compute_video_env_budget ---

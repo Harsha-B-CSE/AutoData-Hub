@@ -585,10 +585,26 @@ def _has_audio_stream(video_source: Any) -> bool:
         return False
 
 
+def _cuda_available() -> bool:
+    """Check if CUDA/NVENC is available for hardware encoding."""
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except Exception:
+        pass
+    try:
+        # Fallback: check if nvidia-smi is available
+        import subprocess
+        result = subprocess.run(["nvidia-smi"], capture_output=True, timeout=2)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
 def _select_encoder(use_cuda: bool) -> str:
-    """Select best available encoder: NVENC HEVC/H.264 on CUDA, else libx264."""
-    if use_cuda:
-        return "hevc_nvenc"
+    """Select best available encoder: NVENC H.264 on CUDA, else libx264."""
+    if use_cuda and _cuda_available():
+        return "h264_nvenc"
     return "libx264"
 
 
@@ -605,7 +621,7 @@ _NVENC_PRESETS = frozenset({
 def _normalize_encoder_preset(encoder_name: str, preset: Any) -> str:
     name = str(preset or "").strip().lower()
     if encoder_name == "libx264":
-        return name if name in _LIBX264_PRESETS else "medium"
+        return name if name in _LIBX264_PRESETS else "veryfast"
     if name in _NVENC_PRESETS:
         return name
     if name == "veryslow":
@@ -625,16 +641,20 @@ def _clamp_crf(crf: Any) -> int:
 
 def _encoder_setup(encoder_name: str, width: int, height: int, crf: Any, preset: Any) -> Tuple[str, Dict[str, str]]:
     quality = _clamp_crf(crf)
-    if encoder_name == "hevc_nvenc":
+    if encoder_name == "h264_nvenc":
         return "yuv420p", {
             "preset": _normalize_encoder_preset(encoder_name, preset),
             "cq": str(quality),
             "rc": "vbr",
+            "maxrate": "12M",
+            "bufsize": "12M",
         }
     pix_fmt = "yuv420p" if width % 2 == 0 and height % 2 == 0 else "yuv444p"
     return pix_fmt, {
         "preset": _normalize_encoder_preset(encoder_name, preset),
         "crf": str(quality),
+        "maxrate": "12M",
+        "bufsize": "12M",
     }
 
 
@@ -1016,6 +1036,9 @@ class _AvVideoEncodeWriter:
         self._audio_out = None
         self._audio_iter = None
         self._pending_audio = None
+        # Encoder metadata for pipeline
+        self.encoder_name = encoder_name
+        self.cuda_used = encoder_name != "libx264"
         try:
             self._output = av.open(str(self._output_path), "w")
             if audio_path is not None:

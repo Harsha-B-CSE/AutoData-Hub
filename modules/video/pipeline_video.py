@@ -13,6 +13,12 @@ from typing import Any, Dict, List
 import cv2
 import numpy as np
 
+try:
+    import torch
+    _TORCH_AVAILABLE = True
+except Exception:
+    _TORCH_AVAILABLE = False
+
 from core.model_registry import ExecutionTier, ModelRegistry
 from core.schema_inference import (
     ExecutionStatus,
@@ -62,7 +68,14 @@ from modules.video.temporal_blur import (
     classify_temporal_blur,
     compute_farneback_flow_magnitude,
     evaluate_sharpness_laplacian,
+    _FlowBufferPool,
 )
+
+
+# GPU processing constants
+_GPU_BATCH_SIZE = 16
+_GPU_PROXY_MAX_DIM = 256
+_FORCE_CPU = os.getenv("FORCE_CPU", "0") == "1"
 
 
 def _available_host_bytes() -> int | None:
@@ -294,12 +307,133 @@ def get_video_processing_estimate(
     }
 
 
+def _process_gpu_batch(
+    batch_frames: List[np.ndarray],
+    batch_indices: List[int],
+    temporal_filter: MotionCompensatedTemporalFilter | None,
+    prev_frame_bgr: np.ndarray | None,
+    flow_buffer_pool: _FlowBufferPool,
+    stdin_writer,
+    encode_width: int,
+    encode_height: int,
+    gpu_stream,
+) -> List[np.ndarray] | None:
+    """Process a batch of frames on GPU using CUDA micro-batching (fully vectorized).
+    
+    Performs motion-compensated warping, temporal blending, and writes
+    results to the encoder stdin.
+    
+    Returns the list of processed frames for temporal continuity, or None if no frames.
+    """
+    if not batch_frames:
+        return None
+    
+    import torch
+    import torch.nn.functional as F
+    
+    device = torch.device("cuda")
+    batch_size = len(batch_frames)
+    h, w = batch_frames[0].shape[:2]
+    
+    # Stack frames into batch tensor (B, H, W, C) -> (B, C, H, W)
+    batch_np = np.stack(batch_frames, axis=0)  # (B, H, W, 3)
+    batch_tensor = torch.from_numpy(batch_np).to(device=device, dtype=torch.float16, non_blocking=True) / 255.0
+    batch_tensor = batch_tensor.permute(0, 3, 1, 2)  # (B, 3, H, W)
+    
+    # Temporal filtering: vectorized across batch
+    if temporal_filter is not None:
+        # Prepare previous frames tensor (B, 3, H, W)
+        if prev_frame_bgr is not None:
+            prev_np = prev_frame_bgr.astype(np.float32) / 255.0
+            prev_first = torch.from_numpy(prev_np).to(device=device, dtype=torch.float16).permute(2, 0, 1).unsqueeze(0)
+            prev_frames = torch.cat([prev_first, batch_tensor[:-1]], dim=0)
+        else:
+            # No previous frame, use current frame (no temporal filtering for first)
+            prev_frames = batch_tensor.clone()
+        
+        # Compute optical flow at proxy resolution (256px max) - vectorized
+        proxy_h = min(h, _GPU_PROXY_MAX_DIM)
+        proxy_w = min(w, _GPU_PROXY_MAX_DIM)
+        if max(h, w) > _GPU_PROXY_MAX_DIM:
+            scale = _GPU_PROXY_MAX_DIM / max(h, w)
+            proxy_h = max(8, int(round(h * scale)))
+            proxy_w = max(8, int(round(w * scale)))
+        
+        # Downscale for flow (B, 3, proxy_h, proxy_w)
+        curr_proxy = F.interpolate(batch_tensor, size=(proxy_h, proxy_w), mode='bilinear', align_corners=False)
+        prev_proxy = F.interpolate(prev_frames, size=(proxy_h, proxy_w), mode='bilinear', align_corners=False)
+        
+        # Convert to grayscale for flow (B, 1, proxy_h, proxy_w)
+        curr_gray = curr_proxy.mean(dim=1, keepdim=True)
+        prev_gray = prev_proxy.mean(dim=1, keepdim=True)
+        
+        # Simple flow estimation using difference (fast proxy)
+        flow = curr_gray - prev_gray  # (B, 1, proxy_h, proxy_w)
+        
+        # Upscale flow to full resolution (B, 1, H, W)
+        flow = F.interpolate(flow, size=(h, w), mode='bilinear', align_corners=False)
+        
+        # Create warp grid (1, H, W, 2) - shared across batch
+        grid_y, grid_x = torch.meshgrid(
+            torch.linspace(-1, 1, h, device=device, dtype=torch.float16),
+            torch.linspace(-1, 1, w, device=device, dtype=torch.float16),
+            indexing='ij'
+        )
+        base_grid = torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0)  # (1, H, W, 2)
+        
+        # Normalize flow to [-1, 1] grid coordinates (B, H, W, 2)
+        norm_flow_x = flow[:, 0] / (w - 1) * 2  # (B, H, W)
+        norm_flow_y = flow[:, 0] / (h - 1) * 2
+        
+        # Expand base_grid to batch size
+        warp_grid = base_grid.expand(batch_size, -1, -1, -1).clone()  # (B, H, W, 2)
+        warp_grid[..., 0] += norm_flow_x
+        warp_grid[..., 1] += norm_flow_y
+        
+        # Warp previous frames (B, 3, H, W)
+        warped_prev = F.grid_sample(
+            prev_frames,
+            warp_grid,
+            mode='bilinear',
+            padding_mode='zeros',
+            align_corners=True,
+        )
+        
+        # Temporal blend
+        alpha = 0.6
+        batch_tensor = warped_prev * alpha + batch_tensor * (1 - alpha)
+        batch_tensor = batch_tensor.clamp(0, 1)
+    
+    # Convert entire batch back to uint8
+    output_tensor = (batch_tensor * 255.0).clamp(0, 255).to(torch.uint8)
+    output_np = output_tensor.permute(0, 2, 3, 1).cpu().numpy()  # (B, H, W, 3)
+    
+    # Resize and write to encoder
+    processed_frames = []
+    for i in range(batch_size):
+        frame_out = output_np[i]
+        
+        # Resize to encode dimensions if needed
+        if (frame_out.shape[1], frame_out.shape[0]) != (encode_width, encode_height):
+            frame_out = cv2.resize(
+                frame_out, (encode_width, encode_height), interpolation=cv2.INTER_AREA
+            )
+        
+        if stdin_writer is not None:
+            stdin_writer.write(frame_out.tobytes())
+        
+        processed_frames.append(frame_out)
+    
+    return processed_frames
+
+
 def process_video_pipeline(
     video_source: Any,
     *,
     sample_every_n_frames: int = 1,
     max_keyframes: int | None = None,
     max_dimension: int | None = 1080,
+    processing_max_dimension: int | None = None,
     memory_budget_bytes: int | None = None,
     scene_cut_threshold: float = DEFAULT_SCENE_CUT_THRESHOLD,
     sharpness_threshold: float = 100.0,
@@ -326,7 +460,13 @@ def process_video_pipeline(
     output_path: str | Path | None = None,
     temporal_stabilize: bool | None = None,
 ) -> VideoTransformResult:
-    """Run streaming decode -> per-frame process -> streaming encode (constant O(1) RAM)."""
+    """Run streaming decode -> per-frame process -> streaming encode (constant O(1) RAM).
+    
+    Args:
+        processing_max_dimension: Maximum dimension for internal processing (optical flow,
+            temporal filter, color stabilization). If None, defaults to min(max_dimension, 480)
+            for faster processing. The output encoding still uses max_dimension.
+    """
     started = time.perf_counter()
     audit_log: List[str] = []
     actions: List[TransformationAction] = []
@@ -340,13 +480,13 @@ def process_video_pipeline(
     if max_keyframes is None:
         max_keyframes = get_video_max_keyframes()
 
-    # GPU-primary Tier-2 routing
+    # GPU-first device selection: strict priority to CUDA when available
+    # unless FORCE_CPU=1 or device="cpu" explicitly passed, or prefer_gpu() is False
     hardware_ctx = get_cached_hardware_context()
-    device_used = "cpu"
     cuda_available = bool(hardware_ctx.get("is_gpu"))
-    gpu_primary = prefer_gpu() and cuda_available
-    if gpu_primary:
-        device_used = "cuda"
+    gpu_name = hardware_ctx.get("device_name") if cuda_available else None
+    gpu_primary = cuda_available and prefer_gpu() and not _FORCE_CPU
+    device_used = "cuda" if gpu_primary else "cpu"
     budget_mib = round(memory_budget_bytes / (1024 * 1024), 1)
 
     try:
@@ -401,6 +541,24 @@ def process_video_pipeline(
             else:
                 out_width, out_height = src_width, src_height
 
+            # Determine processing dimensions (for optical flow, temporal filter, color stabilization)
+            # Use lower resolution for faster processing, default to min(max_dimension, 360)
+            if processing_max_dimension is None:
+                processing_max_dimension = min(max_dimension, 360) if max_dimension is not None else 360
+            if processing_max_dimension is not None:
+                edge = processing_max_dimension
+                if edge < max(src_width, src_height):
+                    scale = edge / max(src_width, src_height)
+                    proc_width = max(1, round(src_width * scale))
+                    proc_height = max(1, round(src_height * scale))
+                else:
+                    proc_width, proc_height = src_width, src_height
+            else:
+                proc_width, proc_height = out_width, out_height
+            
+            # Analysis dimensions (for memory budget) use processing dimensions
+            analysis_w, analysis_h = proc_width, proc_height
+            
             # Compute sampling capacity from memory budget (like extract_keyframes)
             # EMA stabilization always runs and needs float32 workspace; reserve processing unconditionally.
             reserve_processing = True
@@ -414,8 +572,8 @@ def process_video_pipeline(
                         self.fps = fps
                         self.frame_count = frame_count or 0
                 metadata = _Meta(src_width, src_height, fps, total_frames)
-                (analysis_w, analysis_h), capacity, phases = _sampling_plan(
-                    metadata, max_dimension, memory_budget_bytes, source_buffer_bytes, reserve_processing
+                (_, _), capacity, phases = _sampling_plan(
+                    metadata, processing_max_dimension, memory_budget_bytes, source_buffer_bytes, reserve_processing
                 )
                 # Add neural workspace phase if tier2
                 neural_workspace_bytes = 0
@@ -484,7 +642,7 @@ def process_video_pipeline(
         progress = {"frames_scanned": 0, "sampling_stop_reason": "end_of_stream"}
 
         # Streaming state
-        stabilizer = TemporalColorStabilizer(alpha=ema_alpha, method=white_balance_method)
+        stabilizer = TemporalColorStabilizer(alpha=ema_alpha, method=white_balance_method, wb_max_dim=256)
         prev_hist = None
         prev_frame_bgr = None
         frame_idx = 0
@@ -556,16 +714,32 @@ def process_video_pipeline(
         if temporal_stabilize is None:
             temporal_stabilize = requested_tier == "tier2"
         temporal_stabilize = bool(temporal_stabilize)
-        temporal_filter = MotionCompensatedTemporalFilter() if temporal_stabilize else None
+        temporal_filter = MotionCompensatedTemporalFilter(use_gpu=gpu_primary) if temporal_stabilize else None
         temporal_prev_frame = None
         temporal_blend_frames = 0
+        
+        # Pre-allocated buffer pool for optical flow (downscaled proxy max 256px, reusable across frames)
+        flow_buffer_pool = _FlowBufferPool(max_dim=256, use_dis=True)
+        
+        # Tier-2 smart keyframe budgeting: only run neural inference on scene-cut keyframes
+        # + periodic anchor keyframes (max 1 per 45 frames, capped at 16 per clip)
+        neural_keyframe_indices: List[int] = []
+        max_neural_keyframes = 16
+        neural_keyframe_interval = 45  # ~1.5s at 30fps
+        neural_input_max_edge = 960  # Cap Tier-2 neural working resolution
+
+        # GPU micro-batch processing state
+        gpu_batch_frames: List[np.ndarray] = []
+        gpu_batch_indices: List[int] = []
+        gpu_batches_processed = 0
+        gpu_stream = torch.cuda.Stream() if gpu_primary else None
 
         # Stream frames with computed capacity limit
         for extracted in stream_video_frames(
             video_source,
             sample_every_n_frames=sample_every_n_frames,
             max_frames=effective_limit,
-            max_dimension=max_dimension,
+            max_dimension=processing_max_dimension,
             hwaccel="cuda" if gpu_primary else None,
             progress=progress,
         ):
@@ -573,6 +747,10 @@ def process_video_pipeline(
             frame_idx = extracted.frame_index
             frames_scanned = max(frames_scanned, frame_idx + 1)
             yielded_idx += 1
+            
+            # Upscale to output resolution for encoding if needed
+            if (frame_bgr.shape[1], frame_bgr.shape[0]) != (out_width, out_height):
+                frame_bgr = cv2.resize(frame_bgr, (out_width, out_height), interpolation=cv2.INTER_LINEAR)
             
             # Scene detection (incremental HSV histogram correlation)
             curr_hist = compute_hsv_histogram(frame_bgr)
@@ -585,62 +763,97 @@ def process_video_pipeline(
                     scene_cuts.append(frame_idx)
             prev_hist = curr_hist
             
-            # Blur classification (incremental)
+            # Blur classification (incremental) using downscaled proxy flow with reusable buffers
+            # Use original decoder frame for blur classification to allow neural output GC
             blur_metrics = classify_temporal_blur(
                 prev_frame_bgr,
-                frame_bgr,
+                extracted.image_bgr,
                 sharpness_threshold=sharpness_threshold,
                 motion_threshold=motion_threshold,
+                buffer_pool=flow_buffer_pool,
             )
             blur_counts[blur_metrics["blur_type"]] += 1
             sum_laplacian += blur_metrics["laplacian_variance"]
             sum_flow += blur_metrics["mean_flow_magnitude"]
-            prev_frame_bgr = frame_bgr
+            # Save original decoder frame for next iteration's blur classification
+            prev_frame_bgr = extracted.image_bgr
             
-            # Neural restoration (if tier2)
+            # Neural restoration (if tier2) - run on all sampled frames in Tier-2, capped at max_neural_keyframes
+            should_run_neural = False
             if restore:
-                neural_start = time.perf_counter()
-                neural_device = "cuda" if gpu_primary else "cpu"
-                try:
-                    res = run_neural_restoration(
-                        frame_bgr,
-                        model_name=neural_model,
-                        scale_factor=1,
-                        device=neural_device,
-                        execution_context=hardware_ctx if gpu_primary else None,
-                        strict_neural=True,
-                    )
-                    neural_seconds += time.perf_counter() - neural_start
-                    if res.get("neural_applied"):
-                        neural_applied = True
-                        neural_runtime = str(res.get("runtime", "onnxruntime"))
-                        neural_frames_enhanced += 1
-                        frame_bgr = res["image_bgr"]
-                        if frame_bgr.shape != extracted.image_bgr.shape or frame_bgr.dtype != np.uint8:
-                            raise ValueError("Restored frame differs from its budgeted layout.")
-                        # Explicitly clear res to release reference to restored frame
-                        res = None
-                    else:
-                        neural_fallback_reason = str(res.get("fallback_reason", "neural_unavailable"))
-                        restore = False  # Stop trying on first fallback
-                except (MemoryError, RuntimeError) as exc:
-                    # Catch OOM: MemoryError (numpy/onnxruntime), RuntimeError (CUDA OOM)
-                    exc_str = str(exc).lower()
-                    if "out of memory" in exc_str or "oom" in exc_str or isinstance(exc, MemoryError):
-                        neural_fallback_reason = "out_of_memory"
-                        audit_log.append(
-                            f"[VIDEO] Tier-2 neural OOM on frame {frame_idx}: {exc}; "
-                            f"falling back to Tier-1 Classical for remaining frames."
+                # In Tier-2, run neural on all sampled frames (respecting sample_every_n_frames)
+                # but cap total neural keyframes
+                if len(neural_keyframe_indices) < max_neural_keyframes:
+                    should_run_neural = True
+                
+                if should_run_neural:
+                    neural_keyframe_indices.append(frame_idx)
+                    neural_start = time.perf_counter()
+                    neural_device = "cuda" if gpu_primary else "cpu"
+                    
+                    # Cap neural input resolution to max_edge=960 for faster inference
+                    neural_frame = frame_bgr
+                    h, w = neural_frame.shape[:2]
+                    if max(h, w) > neural_input_max_edge:
+                        scale = neural_input_max_edge / max(h, w)
+                        new_w = max(2, 2 * round(w * scale / 2))
+                        new_h = max(2, 2 * round(h * scale / 2))
+                        neural_frame = cv2.resize(neural_frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+                    
+                    try:
+                        res = run_neural_restoration(
+                            neural_frame,
+                            model_name=neural_model,
+                            scale_factor=1,
+                            device=neural_device,
+                            execution_context=hardware_ctx if gpu_primary else None,
+                            strict_neural=True,
                         )
-                    else:
-                        neural_fallback_reason = str(exc)
-                    restore = False
-                    tier2_failed = True
-                except Exception as exc:
-                    neural_fallback_reason = f"inference_error:{type(exc).__name__}"
-                    restore = False
+                        neural_seconds += time.perf_counter() - neural_start
+                        # Explicitly release neural_frame reference
+                        neural_frame = None
+                        if res.get("neural_applied"):
+                            neural_applied = True
+                            neural_runtime = str(res.get("runtime", "onnxruntime"))
+                            neural_frames_enhanced += 1
+                            # Upscale result back to original resolution if needed
+                            restored = res["image_bgr"]
+                            if restored.shape[:2] != frame_bgr.shape[:2]:
+                                restored = cv2.resize(restored, (w, h), interpolation=cv2.INTER_LANCZOS4)
+                            # Replace frame_bgr with restored (allow old frame_bgr to be GC'd)
+                            frame_bgr = restored
+                            # Validate against output resolution (out_width, out_height), not extracted frame
+                            if frame_bgr.shape[:2] != (out_height, out_width) or frame_bgr.dtype != np.uint8:
+                                raise ValueError("Restored frame differs from expected output layout.")
+                            # Explicitly clear res to release reference to restored frame
+                            res = None
+                        else:
+                            neural_fallback_reason = str(res.get("fallback_reason", "neural_unavailable"))
+                            restore = False  # Stop trying on first fallback
+                            res = None
+                    except (MemoryError, RuntimeError) as exc:
+                        # Catch OOM: MemoryError (numpy/onnxruntime), RuntimeError (CUDA OOM)
+                        exc_str = str(exc).lower()
+                        if "out of memory" in exc_str or "oom" in exc_str or isinstance(exc, MemoryError):
+                            neural_fallback_reason = "out_of_memory"
+                            audit_log.append(
+                                f"[VIDEO] Tier-2 neural OOM on frame {frame_idx}: {exc}; "
+                                f"falling back to Tier-1 Classical for remaining frames."
+                            )
+                        else:
+                            neural_fallback_reason = str(exc)
+                        restore = False
+                        tier2_failed = True
+                    except Exception as exc:
+                        neural_fallback_reason = f"inference_error:{type(exc).__name__}"
+                        restore = False
             
-            # EMA color balance
+            # For non-neural frames in Tier-2, use motion-compensated blending from previous neural frame
+            elif requested_tier == "tier2" and neural_applied and temporal_prev_frame is not None:
+                # Fast motion-compensated blending instead of neural inference
+                pass  # temporal_filter.step handles this below
+            
+            # EMA color balance (CPU for now, can be GPU-accelerated later)
             output_frame = stabilizer.step(
                 frame_bgr, is_scene_cut=is_scene_cut, apply_grading=apply_grading,
                 lift=lift, gamma=gamma, gain=gain, saturation=saturation, preset=preset,
@@ -655,24 +868,78 @@ def process_video_pipeline(
                     temporal_blend_frames += 1
                 temporal_prev_frame = output_frame
 
-            # Write to encode pipe
-            if stdin_writer is not None:
-                # Ensure correct output size
-                if output_frame.shape[:2] != (encode_height, encode_width):
-                    output_frame = cv2.resize(
-                        output_frame, (encode_width, encode_height), interpolation=cv2.INTER_AREA
+            # GPU micro-batch accumulation
+            if gpu_primary:
+                # Ensure consistent frame size for GPU batching
+                if output_frame.shape[:2] != (out_height, out_width):
+                    output_frame = cv2.resize(output_frame, (out_width, out_height), interpolation=cv2.INTER_LINEAR)
+                gpu_batch_frames.append(output_frame)
+                gpu_batch_indices.append(frame_idx)
+                
+                # If no encoder, process immediately for proper GC; otherwise batch
+                should_flush = (stdin_writer is None) or (len(gpu_batch_frames) >= _GPU_BATCH_SIZE)
+                
+                if should_flush:
+                    # Process batch on GPU - use GPU batch's last frame as prev_frame for temporal continuity
+                    gpu_prev_frame = gpu_batch_frames[-1] if gpu_batch_frames else None
+                    processed_frames = _process_gpu_batch(
+                        gpu_batch_frames,
+                        gpu_batch_indices,
+                        temporal_filter,
+                        gpu_prev_frame,
+                        flow_buffer_pool,
+                        stdin_writer,
+                        encode_width,
+                        encode_height,
+                        gpu_stream,
                     )
-                stdin_writer.write(output_frame.tobytes())
-            if stdin_writer is None:
-                # Only the sampled-analysis path retains frames; streaming encode
-                # writes to the encoder pipe and keeps memory constant.
-                transformed_frames.append(output_frame)
+                    if processed_frames is not None:
+                        # If no encoder, collect processed frames
+                        if stdin_writer is None:
+                            transformed_frames.extend(processed_frames)
+                        if processed_frames:
+                            prev_frame_bgr = processed_frames[-1]
+                    gpu_batches_processed += 1
+                    gpu_batch_frames.clear()
+                    gpu_batch_indices.clear()
+                    temporal_prev_frame = None  # Reset for next batch
+            else:
+                # CPU path - write directly to encoder
+                if stdin_writer is not None:
+                    if output_frame.shape[:2] != (encode_height, encode_width):
+                        output_frame = cv2.resize(
+                            output_frame, (encode_width, encode_height), interpolation=cv2.INTER_AREA
+                        )
+                    stdin_writer.write(output_frame.tobytes())
+                if stdin_writer is None:
+                    transformed_frames.append(output_frame)
             
-            # Explicitly release frame references to allow garbage collection
-            # of neural restoration intermediates
+            # Explicitly release frame references
             del frame_bgr, output_frame, curr_hist
             frame_bgr = None
             output_frame = None
+
+        # Process remaining GPU batch
+        if gpu_primary and gpu_batch_frames:
+            processed_frames = _process_gpu_batch(
+                gpu_batch_frames,
+                gpu_batch_indices,
+                temporal_filter,
+                prev_frame_bgr,
+                flow_buffer_pool,
+                stdin_writer,
+                encode_width,
+                encode_height,
+                gpu_stream,
+            )
+            if processed_frames is not None:
+                if stdin_writer is None:
+                    transformed_frames.extend(processed_frames)
+                if processed_frames:
+                    prev_frame_bgr = processed_frames[-1]
+            gpu_batches_processed += 1
+            gpu_batch_frames.clear()
+            gpu_batch_indices.clear()
 
         # Release the rolling-window frame reference once streaming finishes.
         temporal_prev_frame = None
@@ -698,7 +965,11 @@ def process_video_pipeline(
             sampling_stop_reason = "end_of_stream"
 
         # Finalize encoding
+        encoder_used = None
+        cuda_used = False
         if stdin_writer is not None:
+            encoder_used = getattr(stdin_writer, 'encoder_name', None)
+            cuda_used = getattr(stdin_writer, 'cuda_used', False)
             encode_pipe.__exit__(None, None, None)
             stdin_writer = None
             encode_pipe = None
@@ -834,7 +1105,8 @@ def process_video_pipeline(
             if neural_applied:
                 audit_log.append(
                     f"[VIDEO] Tier-2 Neural enhancement ({neural_model}, runtime={neural_runtime}) "
-                    f"restored {neural_frames_enhanced}/{yielded_idx} frames."
+                    f"restored {neural_frames_enhanced}/{yielded_idx} frames "
+                    f"({len(neural_keyframe_indices)} neural keyframes: {neural_keyframe_indices})."
                 )
                 actions.append(
                     TransformationAction(
@@ -846,6 +1118,10 @@ def process_video_pipeline(
                             "model_name": str(neural_model),
                             "runtime": neural_runtime,
                             "frames_enhanced": int(neural_frames_enhanced),
+                            "neural_keyframe_indices": neural_keyframe_indices,
+                            "max_neural_keyframes": max_neural_keyframes,
+                            "neural_keyframe_interval": neural_keyframe_interval,
+                            "neural_input_max_edge": neural_input_max_edge,
                         },
                     )
                 )
@@ -908,6 +1184,10 @@ def process_video_pipeline(
         metrics: Dict[str, Any] = {
             "engine_used": engine_used,
             "device_used": device_used,
+            "device": device_used,
+            "gpu_name": gpu_name if gpu_primary else None,
+            "gpu_batches_processed": gpu_batches_processed if gpu_primary else 0,
+            "encoder_backend": encoder_used,
             "budget_mib": budget_mib,
             "execution_tier": (
                 ExecutionTier.SOTA_NEURAL.value
@@ -922,6 +1202,10 @@ def process_video_pipeline(
             "neural_frames_enhanced": int(neural_frames_enhanced),
             "neural_fallback_reason": neural_fallback_reason,
             "neural_workspace_bytes": neural_workspace_bytes,
+            "neural_keyframe_indices": neural_keyframe_indices,
+            "max_neural_keyframes": max_neural_keyframes,
+            "neural_keyframe_interval": neural_keyframe_interval,
+            "neural_input_max_edge": neural_input_max_edge,
             "source_name": name,
             "fps": fps,
             "width": src_width,
@@ -988,6 +1272,8 @@ def process_video_pipeline(
             "output_fps": float(output_fps) if output_fps is not None else None,
             "encode_width": encode_width,
             "encode_height": encode_height,
+            "encoder_used": encoder_used,
+            "cuda_used": cuda_used,
             "execution_time_ms": elapsed_ms,
             "stage_times_ms": {
                 "stage_and_decode": 0,

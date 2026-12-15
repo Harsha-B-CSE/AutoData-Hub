@@ -28,6 +28,52 @@ _MAX_SECONDS = 30 * 60
 _MAX_FRAMES = 108_000
 _MAX_PIXELS = 4096 * 2160
 _MAX_OUTPUT_BYTES = 256 * 1024**2
+
+
+def _cuda_available() -> bool:
+    """Check if CUDA/NVENC is available for hardware encoding."""
+    try:
+        import torch
+        return torch.cuda.is_available()
+    except Exception:
+        pass
+    try:
+        # Fallback: check if nvidia-smi is available
+        import subprocess
+        result = subprocess.run(["nvidia-smi"], capture_output=True, timeout=2)
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
+def _select_encoder(use_cuda: bool, quality: int = 20, preset: str = "veryfast") -> tuple[str, Dict[str, str]]:
+    """Select best available encoder: NVENC H.264 on CUDA, else libx264.
+    
+    Priority order when CUDA available:
+    1. h264_nvenc with preset p2 (high quality) or p4 (balanced)
+    2. Fallback to libx264 if NVENC fails
+    
+    Returns (encoder_name, encoder_options).
+    """
+    if use_cuda and _cuda_available():
+        # NVENC presets: p1=fastest ... p7=slowest/best quality
+        # p2 = high quality, p4 = balanced (default)
+        nvenc_preset = "p2" if quality <= 18 else "p4"
+        return "h264_nvenc", {
+            "preset": nvenc_preset,
+            "cq": str(quality),
+            "rc": "vbr",
+            "maxrate": "12M",
+            "bufsize": "12M",
+        }
+    # CPU fallback
+    return "libx264", {
+        "preset": preset,
+        "tune": "zerolatency",
+        "crf": str(quality),
+        "maxrate": "12M",
+        "bufsize": "12M",
+    }
 _INPUT_OPTIONS = {
     "protocol_whitelist": "file",
     "format_whitelist": "mov,mp4,m4a,3gp,3g2,mj2,avi,matroska,webm,mpeg,mpegts",
@@ -343,19 +389,23 @@ def encode_processed_video(
             events = merge(events, chain((first_audio,), audio_frames), key=itemgetter(0))
             del first_audio
 
+        # Select encoder: NVENC H.264 on CUDA, else libx264 with adaptive CRF
+        cuda_available = _cuda_available()
+        encoder_name, encoder_options = _select_encoder(cuda_available, quality=quality, preset=encoder_preset)
+        # _select_encoder already applies quality and preset, but keep for backward compatibility
+
         try:
             with av.open(str(destination), "w", format="mp4", options={
                 "movflags": "+faststart", "movie_timescale": str(_VIDEO_CLOCK.denominator),
             }) as output:
-                picture = output.add_stream("libx264", rate=rate)
+                picture = output.add_stream(encoder_name, rate=rate)
                 picture.width, picture.height, picture.pix_fmt = canvas_width, canvas_height, "yuv420p"
                 picture.time_base = picture.codec_context.time_base = _VIDEO_CLOCK
                 picture.codec_context.thread_count = 2
                 picture.codec_context.flags |= av.codec.context.Flags.frame_duration
                 picture.codec_context.colorspace = picture.codec_context.color_range = 1  # BT.709 matrix, TV range
                 picture.codec_context.sample_aspect_ratio = Fraction(1)
-                picture.options = {"preset": encoder_preset, "tune": "zerolatency", "crf": str(quality),
-                                   "maxrate": "12M", "bufsize": "12M"}
+                picture.options = encoder_options
                 soundtrack = output.add_stream("aac", rate=_AUDIO_RATE)
                 soundtrack.layout = "mono" if audio is None or audio.channels == 1 else "stereo"
                 soundtrack.bit_rate = 96_000 if soundtrack.layout.name == "mono" else 160_000
@@ -425,4 +475,6 @@ def encode_processed_video(
         "motion_complexity_tier": motion_complexity_tier,
         "adaptive_crf_applied": bool(adaptive_applied),
         "output_crf": int(quality),
+        "encoder_used": encoder_name,
+        "cuda_used": cuda_available,
     }

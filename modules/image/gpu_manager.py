@@ -261,6 +261,10 @@ def _create_onnx_session(
             providers=list(providers),
             provider_options=provider_options,
         )
+    except TypeError:
+        return ort.InferenceSession(
+            str(model_path), sess_options=options, providers=list(providers)
+        )
     except Exception:
         if not {"CUDAExecutionProvider", "CPUExecutionProvider"}.issubset(providers):
             raise
