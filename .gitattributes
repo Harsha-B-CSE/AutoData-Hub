@@ -9,3 +9,9 @@
 *.pdf binary
 *.zip binary
 *.onnx binary
+
+modules/video/** linguist-generated=true
+ui/tabs_video/** linguist-generated=true
+ui/tabs/tab_video.py linguist-generated=true
+utils/verify_video_deliverable.py linguist-generated=true
+tests/*video* linguist-generated=true
