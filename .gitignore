@@ -118,3 +118,15 @@ Thumbs.db
 Desktop.ini
 
 storage/versions/
+
+.scratch_flow.py
+.search.py
+collected.txt
+pytest_failures.txt
+storage/versions/
+
+.scratch_flow.py
+.search.py
+collected.txt
+pytest_failures.txt
+storage/versions/
