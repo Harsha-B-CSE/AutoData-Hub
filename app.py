@@ -8,6 +8,7 @@ Pipeline: Ingestion → Health Audit → Privacy Firewall → Imputation → Ano
 from __future__ import annotations
 
 from html import escape
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -30,6 +31,7 @@ TABULAR_EXTENSIONS = {
 IMAGE_EXTENSIONS = {".zip", ".png", ".jpg", ".jpeg", ".webp"}
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+ENABLE_VIDEO_TAB = os.getenv("ENABLE_VIDEO_TAB", "0").strip().lower() in {"1", "true", "yes"}
 
 
 def detect_file_modality(file_name: str) -> str | None:
@@ -41,7 +43,7 @@ def detect_file_modality(file_name: str) -> str | None:
         return "image"
     if extension in AUDIO_EXTENSIONS:
         return "voice"
-    if extension in VIDEO_EXTENSIONS:
+    if ENABLE_VIDEO_TAB and extension in VIDEO_EXTENSIONS:
         return "video"
     return None
 
@@ -215,6 +217,9 @@ def main() -> None:
         "modality_selector",
         st.session_state.get("active_modality", "tabular"),
     )
+    if selected_modality == "video" and not ENABLE_VIDEO_TAB:
+        selected_modality = "tabular"
+        st.session_state["modality_selector"] = "tabular"
     switch_active_modality(selected_modality, st.session_state)
 
     active_modality = st.session_state.get("active_modality", "tabular")
@@ -229,7 +234,7 @@ def main() -> None:
         uploaded_file = st.session_state.get("voice_dataset")
         _render_voice_workspace(uploaded_file)
         return
-    elif active_modality == "video":
+    elif active_modality == "video" and ENABLE_VIDEO_TAB:
         video_dataset = st.session_state.get("video_dataset")
         if video_dataset is None:
             _render_landing_page(active_modality="video")

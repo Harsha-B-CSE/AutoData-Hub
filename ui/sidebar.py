@@ -2,18 +2,19 @@
 AutoData-Hub UI Sidebar.
 
 Renders the left-panel control surface:
-  - Branded logo & tagline header
-  - File upload (CSV/TSV/XLSX/Parquet/JSON) or DB connection string
-  - Dataset shape & version metadata
-  - Dataset Version Selector with 1-click rollback
-  - Pipeline trigger buttons (run all / step-by-step)
-  - Module configuration expanders
+- Branded logo & tagline header
+- File upload (CSV/TSV/XLSX/Parquet/JSON) or DB connection string
+- Dataset shape & version metadata
+- Dataset Version Selector with 1-click rollback
+- Pipeline trigger buttons (run all / step-by-step)
+- Module configuration expanders
 """
 
 from __future__ import annotations
 
 import hashlib
 from html import escape
+import os
 from pathlib import Path
 from typing import Callable, Optional
 import streamlit as st
@@ -31,6 +32,7 @@ TABULAR_UPLOAD_TYPES = [
 IMAGE_UPLOAD_TYPES = ["zip", "png", "jpg", "jpeg", "webp"]
 VOICE_UPLOAD_TYPES = ["wav", "mp3", "flac", "ogg", "m4a"]
 VIDEO_UPLOAD_TYPES = ["mp4", "avi", "mov", "mkv", "webm"]
+ENABLE_VIDEO_TAB = os.getenv("ENABLE_VIDEO_TAB", "0").strip().lower() in {"1", "true", "yes"}
 
 
 # ---------------------------------------------------------------------------
@@ -339,9 +341,19 @@ def render_sidebar_ingestion(
     """Render modality-aware upload controls and persist the selected source."""
     st.markdown(section_header("📂 Data Source"), unsafe_allow_html=True)
 
+    modality_options = ["tabular", "image", "voice"] + (["video"] if ENABLE_VIDEO_TAB else [])
+    if st.session_state.get("modality_selector") not in modality_options:
+        st.session_state["modality_selector"] = "tabular"
+
+    video_help_line = (
+        "\n- **📹 Video Media:** Clips (MP4/MOV/AVI/MKV/WEBM) — Keyframe Extraction, HSV Scene Cuts, Optical Flow Blur Diagnostics, EMA Color Stabilization, Optional Neural Restoration, and 1080p MP4 Export."
+        if ENABLE_VIDEO_TAB
+        else ""
+    )
+
     selected_modality = st.radio(
         "Data Modality",
-        options=["tabular", "image", "voice", "video"],
+        options=modality_options,
         format_func=lambda value: {
             "tabular": "📊 Tabular Datasets",
             "image": "🖼️ Image Datasets",
@@ -355,8 +367,8 @@ def render_sidebar_ingestion(
             "**Choose when:**\n"
             "- **📊 Tabular:** Structured tables (CSV, Excel, Parquet, SQL) — Health Audit, PII Firewall, Imputation, Anomaly Ensemble, and `pipeline.py` Export.\n"
             "- **🖼️ Image:** Photos or image ZIP archives — Focus/Sharpness triage, Dual-Tier OpenCV/ONNX Restoration, White Balance/CDL Color Grading, and Letterbox Export.\n"
-            "- **🎙️ Voice / Audio:** Upload a file or record a clip, then enhance speech with MossFormer2_SE_48K and export the mastered audio.\n"
-            "- **📹 Video Media:** Clips (MP4/MOV/AVI/MKV/WEBM) — Keyframe Extraction, HSV Scene Cuts, Optical Flow Blur Diagnostics, EMA Color Stabilization, Optional Neural Restoration, and 1080p MP4 Export.\n\n"
+            "- **🎙️ Voice / Audio:** Upload a file or record a clip, then enhance speech with MossFormer2_SE_48K and export the mastered audio."
+            f"{video_help_line}\n\n"
             "**Caution:** Switching modalities clears the active uploaded session state to avoid cross-type contamination."
         ),
     )
@@ -449,7 +461,7 @@ def render_sidebar_ingestion(
             st.rerun()
         return
 
-    if selected_modality == "video":
+    if ENABLE_VIDEO_TAB and selected_modality == "video":
         uploaded = st.file_uploader(
             "Upload video media",
             type=VIDEO_UPLOAD_TYPES,
@@ -832,7 +844,7 @@ def render_sidebar(
             _render_image_panel()
         elif st.session_state.get("active_modality") == "voice":
             _render_voice_panel()
-        else:
+        elif ENABLE_VIDEO_TAB and st.session_state.get("active_modality") == "video":
             _render_video_panel()
 
         st.markdown("<br>", unsafe_allow_html=True)
